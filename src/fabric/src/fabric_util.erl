@@ -27,7 +27,7 @@
 ]).
 -export([request_timeout/0, attachments_timeout/0, all_docs_timeout/0, view_timeout/1, timeout/2]).
 -export([abs_request_timeout/0]).
--export([log_timeout/2, remove_done_workers/2]).
+-export([log_timeout/1, log_timeout/2, remove_done_workers/2]).
 -export([is_users_db/1, is_replicator_db/1]).
 -export([open_cluster_db/1, open_cluster_db/2]).
 -export([is_partitioned/1]).
@@ -102,14 +102,23 @@ timeout(Type, Default) ->
     end.
 
 log_timeout(Workers, EndPoint) ->
+    log_timeout([{EndPoint, Workers}]).
+
+% One timeout per request, whatever endpoints its workers run
+log_timeout(EndPointWorkers) ->
     CounterKey = [fabric, worker, timeouts],
     couch_stats:increment_counter(CounterKey),
-    lists:map(
-        fun(#shard{node = Dest, name = Name}) ->
-            Fmt = "fabric_worker_timeout ~s,~p,~p",
-            couch_log:error(Fmt, [EndPoint, Dest, Name])
+    lists:flatmap(
+        fun({EndPoint, Workers}) ->
+            lists:map(
+                fun(#shard{node = Dest, name = Name}) ->
+                    Fmt = "fabric_worker_timeout ~s,~p,~p",
+                    couch_log:error(Fmt, [EndPoint, Dest, Name])
+                end,
+                Workers
+            )
         end,
-        Workers
+        EndPointWorkers
     ).
 
 % Return {abs, MonotonicMSec}. This is a format used by erpc to

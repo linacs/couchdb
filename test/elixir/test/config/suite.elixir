@@ -213,6 +213,15 @@
     "design doc path",
     "design doc path with slash in db name"
   ],
+  "DigestReadsTest": [
+    "GET answers 304 to the ETag of the current revision only",
+    "GET answers the same document whatever the hedge does",
+    "GET answers what reading every copy answers",
+    "GET of a _local doc, in _users or with other options reads every copy",
+    "GET of a deleted or missing doc answers as reading every copy",
+    "GET reads every copy while the option is off",
+    "GET with local_seq answers the sequence of the copy read"
+  ],
   "DocHeadWithoutBodyTest": [
     "HEAD answers 304 to the ETag of the current revision only",
     "HEAD answers with the headers of GET but Content-Length, body unread",
