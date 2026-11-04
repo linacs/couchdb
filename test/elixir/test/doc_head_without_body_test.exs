@@ -284,8 +284,8 @@ defmodule DocHeadWithoutBodyTest do
     assert connection(head) == connection(get)
   end
 
-  # Until every copy has the revision, a copy still without it disagrees and
-  # the HEAD falls back to reading the document.
+  # Every copy holds the revision before the test reads it, so that no repair
+  # runs behind its counters.
   defp create_doc(db_name, id, body) do
     resp = Couch.put("/#{db_name}/#{id}", body: body, query: %{w: 3})
     assert resp.status_code in [201, 202]

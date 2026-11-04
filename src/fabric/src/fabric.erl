@@ -320,9 +320,11 @@ get_doc_info(DbName, Id, Options) ->
 
 %% @doc Retrieves the revision path and deleted flag of the winning revision
 %% open_doc/3 would return, under the same read quorum. The copies answer
-%% from their id trees; any disagreement, error or copy that must read the
-%% body to answer makes it fall back once to open_doc/3. Both reads share one
-%% request timeout; a repair the fallback waits for has its own, as after
+%% from their id trees, and their replies are judged as open_doc/3 judges
+%% documents: a quorum whose only dissent is its ancestors answers and repairs
+%% in the background; a real disagreement, an error or a copy that must read
+%% the body to answer makes it fall back once to open_doc/3. Both reads share
+%% one request timeout; a repair the fallback waits for has its own, as after
 %% open_doc/3.
 -spec get_doc_rev(dbname(), docid(), [option()]) ->
     {ok, {revision_path(), boolean()}}
