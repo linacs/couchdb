@@ -43,6 +43,7 @@
     open_doc/3,
     open_revs/3, open_revs/4,
     get_doc_info/3,
+    get_doc_rev/3,
     get_full_doc_info/3,
     get_missing_revs/2, get_missing_revs/3,
     update_doc/3,
@@ -75,6 +76,7 @@
 -type dbname() :: (iodata() | tuple()).
 -type docid() :: iodata().
 -type revision() :: {integer(), binary()}.
+-type revision_path() :: {integer(), [binary()]}.
 -type callback() :: fun((any(), any()) -> {ok | stop, any()}).
 -type json_obj() :: {[{binary() | atom(), any()}]}.
 -type option() :: atom() | {atom(), any()}.
@@ -315,6 +317,21 @@ open_revs(DbName, Id, Revs, Options) ->
 get_doc_info(DbName, Id, Options) ->
     Options1 = [doc_info | Options],
     fabric_doc_open:go(dbname(DbName), docid(Id), opts(Options1)).
+
+%% @doc Retrieves the revision path and deleted flag of the winning revision
+%% open_doc/3 would return, under the same read quorum. The copies answer
+%% from their id trees; any disagreement, error or copy that must read the
+%% body to answer makes it fall back once to open_doc/3. Both reads share one
+%% request timeout; a repair the fallback waits for has its own, as after
+%% open_doc/3.
+-spec get_doc_rev(dbname(), docid(), [option()]) ->
+    {ok, {revision_path(), boolean()}}
+    | {not_found, missing | deleted}
+    | {timeout, any()}
+    | {error, any()}
+    | {error, any() | any()}.
+get_doc_rev(DbName, Id, Options) ->
+    fabric_doc_open:go_rev(dbname(DbName), docid(Id), opts(Options)).
 
 %% @doc Retrieves a full information on a document with a given id
 -spec get_full_doc_info(dbname(), docid(), [options()]) ->

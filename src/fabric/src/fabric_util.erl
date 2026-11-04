@@ -15,7 +15,7 @@
 -export([
     submit_jobs/3, submit_jobs/4,
     cleanup/1,
-    recv/4,
+    recv/4, recv/5,
     get_db/1, get_db/2,
     error_info/1,
     update_counter/3,
@@ -74,7 +74,10 @@ cleanup(Workers) ->
     rexi:kill_all([{Node, Ref} || #shard{node = Node, ref = Ref} <- Workers]).
 
 recv(Workers, Keypos, Fun, Acc0) ->
-    rexi_utils:recv(Workers, Keypos, Fun, Acc0, request_timeout(), infinity).
+    recv(Workers, Keypos, Fun, Acc0, request_timeout()).
+
+recv(Workers, Keypos, Fun, Acc0, Timeout) ->
+    rexi_utils:recv(Workers, Keypos, Fun, Acc0, Timeout, infinity).
 
 request_timeout() ->
     timeout("request", "60000").
