@@ -12,7 +12,7 @@
 
 -module(fabric_doc_open).
 
--export([go/3]).
+-export([go/3, go_rev/3]).
 
 -include_lib("mem3/include/mem3.hrl").
 -include_lib("couch/include/couch_db.hrl").
@@ -28,6 +28,9 @@
 }).
 
 go(DbName, Id, Options) ->
+    go(DbName, Id, Options, fabric_util:request_timeout()).
+
+go(DbName, Id, Options, Timeout) ->
     Handler =
         case proplists:get_value(doc_info, Options) of
             true -> get_doc_info;
@@ -50,7 +53,7 @@ go(DbName, Id, Options) ->
         replies = []
     },
     RexiMon = fabric_util:create_monitors(Workers),
-    try fabric_util:recv(Workers, #shard.ref, fun handle_message/3, Acc0) of
+    try fabric_util:recv(Workers, #shard.ref, fun handle_message/3, Acc0, Timeout) of
         {ok, #acc{} = Acc} when Handler =:= open_doc ->
             Reply = handle_response(Acc),
             format_reply(Reply, SuppressDeletedDoc);
@@ -66,6 +69,106 @@ go(DbName, Id, Options) ->
     after
         rexi_monitor:stop(RexiMon)
     end.
+
+% R agreeing copies and no disagreement answer; anything else falls back once
+% to go/3 within what is left of the deadline (see fabric:get_doc_rev/3).
+go_rev(DbName, Id, Options) ->
+    Deadline = deadline(fabric_util:request_timeout()),
+    case rev_quorum(DbName, Id, Options, remaining(Deadline)) of
+        {ok, Reply} ->
+            couch_stats:increment_counter([fabric, doc_rev, quorum]),
+            format_rev_reply(Reply, not lists:member(deleted, Options));
+        fallback ->
+            couch_stats:increment_counter([fabric, doc_rev, fallback]),
+            case go(DbName, Id, Options, remaining(Deadline)) of
+                {ok, #doc{revs = Revs, deleted = Deleted}} ->
+                    {ok, {Revs, Deleted}};
+                Else ->
+                    Else
+            end;
+        Error ->
+            Error
+    end.
+
+rev_quorum(DbName, Id, Options, Timeout) ->
+    Workers = fabric_util:submit_jobs(mem3:shards(DbName, Id), get_doc_rev, [Id, Options]),
+    R = fabric_util:r_from_opts(DbName, Options),
+    Acc0 = #acc{
+        dbname = DbName,
+        workers = Workers,
+        r = min(mem3:n(DbName), R),
+        state = r_not_met,
+        replies = []
+    },
+    RexiMon = fabric_util:create_monitors(Workers),
+    try fabric_util:recv(Workers, #shard.ref, fun handle_rev_message/3, Acc0, Timeout) of
+        {ok, #acc{state = r_met, q_reply = Reply}} ->
+            {ok, Reply};
+        {ok, #acc{}} ->
+            fallback;
+        {timeout, #acc{workers = DefunctWorkers}} ->
+            fabric_util:log_timeout(DefunctWorkers, "get_doc_rev"),
+            fabric_util:cleanup(DefunctWorkers),
+            {error, timeout};
+        Error ->
+            Error
+    after
+        rexi_monitor:stop(RexiMon)
+    end.
+
+handle_rev_message({rexi_DOWN, _, {_, Node}, _}, _Worker, Acc) ->
+    Workers = [W || #shard{node = N} = W <- Acc#acc.workers, N /= Node],
+    continue_or_fall_back(Acc#acc{workers = Workers});
+handle_rev_message({rexi_EXIT, _Reason}, Worker, Acc) ->
+    fall_back(Acc#acc{workers = lists:delete(Worker, Acc#acc.workers)});
+handle_rev_message({ok, {{_Pos, _Revs}, _Deleted}} = Reply, Worker, Acc) ->
+    count_rev_reply(Reply, Worker, Acc);
+handle_rev_message({not_found, missing} = Reply, Worker, Acc) ->
+    count_rev_reply(Reply, Worker, Acc);
+handle_rev_message(_NeedsBodyOrError, Worker, Acc) ->
+    fall_back(Acc#acc{workers = lists:delete(Worker, Acc#acc.workers)}).
+
+count_rev_reply(Reply, Worker, Acc) ->
+    Replies = fabric_util:update_counter(Reply, 1, Acc#acc.replies),
+    Workers = lists:delete(Worker, Acc#acc.workers),
+    case Replies of
+        [{_, {QuorumReply, Count}}] when Count >= Acc#acc.r ->
+            fabric_util:cleanup(Workers),
+            {stop, Acc#acc{workers = [], replies = Replies, state = r_met, q_reply = QuorumReply}};
+        _ ->
+            continue_or_fall_back(Acc#acc{workers = Workers, replies = Replies})
+    end.
+
+continue_or_fall_back(#acc{workers = Workers, replies = Replies, r = R} = Acc) ->
+    Agreeing =
+        case Replies of
+            [] -> 0;
+            [{_, {_, Count}}] -> Count;
+            _Disagreement -> -1
+        end,
+    case Agreeing >= 0 andalso Agreeing + length(Workers) >= R of
+        true -> {ok, Acc};
+        false -> fall_back(Acc)
+    end.
+
+fall_back(#acc{workers = Workers} = Acc) ->
+    fabric_util:cleanup(Workers),
+    {stop, Acc#acc{workers = [], state = fallback}}.
+
+format_rev_reply({ok, {_Revs, true}}, true) ->
+    {not_found, deleted};
+format_rev_reply(Reply, _) ->
+    Reply.
+
+deadline(infinity) ->
+    infinity;
+deadline(Timeout) ->
+    erlang:monotonic_time(millisecond) + Timeout.
+
+remaining(infinity) ->
+    infinity;
+remaining(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 handle_message({rexi_DOWN, _, {_, Node}, _}, _Worker, Acc) ->
     NewWorkers = [W || #shard{node = N} = W <- Acc#acc.workers, N /= Node],
@@ -238,7 +341,21 @@ open_doc_test_() ->
                 ?TDEF_FE(t_read_repair),
                 ?TDEF_FE(t_no_read_repair_for_replicator),
                 ?TDEF_FE(t_handle_response_quorum_met),
-                ?TDEF_FE(t_get_doc_info)
+                ?TDEF_FE(t_get_doc_info),
+                ?TDEF_FE(t_rev_quorum_met),
+                ?TDEF_FE(t_rev_missing_quorum_met),
+                ?TDEF_FE(t_rev_divergence_falls_back),
+                ?TDEF_FE(t_rev_divergence_stops_early),
+                ?TDEF_FE(t_rev_history_divergence_falls_back),
+                ?TDEF_FE(t_rev_missing_and_found_falls_back),
+                ?TDEF_FE(t_rev_needs_body_falls_back),
+                ?TDEF_FE(t_rev_exit_falls_back),
+                ?TDEF_FE(t_rev_down_workers),
+                ?TDEF_FE(t_rev_unreachable_quorum_falls_back),
+                ?TDEF_FE(t_go_rev_quorum),
+                ?TDEF_FE(t_go_rev_fallback),
+                ?TDEF_FE(t_go_rev_fallback_within_deadline),
+                ?TDEF_FE(t_go_rev_timeout_does_not_fall_back)
             ]
         }
     }.
@@ -587,7 +704,7 @@ t_get_doc_info(_) ->
     meck:expect(mem3, n, fun(_) -> 3 end),
     meck:expect(mem3, quorum, fun(_) -> 2 end),
 
-    meck:expect(fabric_util, recv, fun(_, _, _, _) ->
+    meck:expect(fabric_util, recv, fun(_, _, _, _, _) ->
         {ok, #acc{state = r_not_met}}
     end),
     Rsp1 = fabric_doc_open:go("test", "one", [doc_info]),
@@ -596,7 +713,7 @@ t_get_doc_info(_) ->
     Rsp2 = fabric_doc_open:go("test", "one", [{doc_info, full}]),
     ?assertEqual({error, quorum_not_met}, Rsp2),
 
-    meck:expect(fabric_util, recv, fun(_, _, _, _) ->
+    meck:expect(fabric_util, recv, fun(_, _, _, _, _) ->
         {ok, #acc{state = r_met, q_reply = not_found}}
     end),
     MissingRsp1 = fabric_doc_open:go("test", "one", [doc_info]),
@@ -604,14 +721,14 @@ t_get_doc_info(_) ->
     MissingRsp2 = fabric_doc_open:go("test", "one", [{doc_info, full}]),
     ?assertEqual({not_found, missing}, MissingRsp2),
 
-    meck:expect(fabric_util, recv, fun(_, _, _, _) ->
+    meck:expect(fabric_util, recv, fun(_, _, _, _, _) ->
         A = #doc_info{},
         {ok, #acc{state = r_met, q_reply = {ok, A}}}
     end),
     {ok, Rec1} = fabric_doc_open:go("test", "one", [doc_info]),
     ?assert(is_record(Rec1, doc_info)),
 
-    meck:expect(fabric_util, recv, fun(_, _, _, _) ->
+    meck:expect(fabric_util, recv, fun(_, _, _, _, _) ->
         A = #full_doc_info{deleted = true},
         {ok, #acc{state = r_met, q_reply = {ok, A}}}
     end),
@@ -619,5 +736,183 @@ t_get_doc_info(_) ->
     ?assertEqual({not_found, deleted}, Rsp3),
     {ok, Rec2} = fabric_doc_open:go("test", "one", [{doc_info, full}, deleted]),
     ?assert(is_record(Rec2, full_doc_info)).
+
+-define(REV_A, {ok, {{2, [<<"a2">>, <<"a1">>]}, false}}).
+-define(REV_B, {ok, {{1, [<<"a1">>]}, false}}).
+
+rev_acc(R) ->
+    rev_acc(R, 3).
+
+rev_acc(R, N) ->
+    Workers = [
+        #shard{node = list_to_atom("n" ++ integer_to_list(I) ++ "@h"), ref = make_ref()}
+     || I <- lists:seq(1, N)
+    ],
+    #acc{workers = Workers, r = R, state = r_not_met, replies = []}.
+
+mock_rev_cleanup() ->
+    meck:expect(fabric_util, cleanup, fun(_) -> ok end).
+
+t_rev_quorum_met(_) ->
+    mock_rev_cleanup(),
+    #acc{workers = [W1, W2, W3]} = Acc0 = rev_acc(2),
+    {ok, Acc1} = handle_rev_message(?REV_A, W1, Acc0),
+    ?assertEqual([W2, W3], Acc1#acc.workers),
+    {stop, Acc2} = handle_rev_message(?REV_A, W2, Acc1),
+    ?assertEqual(r_met, Acc2#acc.state),
+    ?assertEqual(?REV_A, Acc2#acc.q_reply),
+    ?assert(meck:called(fabric_util, cleanup, [[W3]])).
+
+t_rev_missing_quorum_met(_) ->
+    mock_rev_cleanup(),
+    #acc{workers = [W1, W2 | _]} = Acc0 = rev_acc(2),
+    {ok, Acc1} = handle_rev_message({not_found, missing}, W1, Acc0),
+    {stop, Acc2} = handle_rev_message({not_found, missing}, W2, Acc1),
+    ?assertEqual(r_met, Acc2#acc.state),
+    ?assertEqual({not_found, missing}, Acc2#acc.q_reply).
+
+% The A, B, B case: open_doc would hand A back after a repair, so a quorum on
+% B must not answer.
+t_rev_divergence_falls_back(_) ->
+    mock_rev_cleanup(),
+    #acc{workers = [W1, W2, W3]} = Acc0 = rev_acc(2),
+    {ok, Acc1} = handle_rev_message(?REV_A, W1, Acc0),
+    {stop, Acc2} = handle_rev_message(?REV_B, W2, Acc1),
+    ?assertEqual(fallback, Acc2#acc.state),
+    ?assert(meck:called(fabric_util, cleanup, [[W3]])).
+
+% With more copies than the quorum needs, the first disagreement stops the
+% wait: the copies still to answer could reach a quorum on either side.
+t_rev_divergence_stops_early(_) ->
+    mock_rev_cleanup(),
+    #acc{workers = [W1, W2, W3, W4, W5]} = Acc0 = rev_acc(3, 5),
+    {ok, Acc1} = handle_rev_message(?REV_A, W1, Acc0),
+    {stop, Acc2} = handle_rev_message(?REV_B, W2, Acc1),
+    ?assertEqual(fallback, Acc2#acc.state),
+    ?assert(meck:called(fabric_util, cleanup, [[W3, W4, W5]])).
+
+% Same winner reached through different histories is a disagreement for
+% open_doc too (fabric_util:make_key/1), which repairs it.
+t_rev_history_divergence_falls_back(_) ->
+    mock_rev_cleanup(),
+    #acc{workers = [W1, W2 | _]} = Acc0 = rev_acc(2),
+    Other = {ok, {{2, [<<"a2">>, <<"x1">>]}, false}},
+    {ok, Acc1} = handle_rev_message(?REV_A, W1, Acc0),
+    {stop, Acc2} = handle_rev_message(Other, W2, Acc1),
+    ?assertEqual(fallback, Acc2#acc.state).
+
+t_rev_missing_and_found_falls_back(_) ->
+    mock_rev_cleanup(),
+    #acc{workers = [W1, W2 | _]} = Acc0 = rev_acc(2),
+    {ok, Acc1} = handle_rev_message({not_found, missing}, W1, Acc0),
+    {stop, Acc2} = handle_rev_message(?REV_A, W2, Acc1),
+    ?assertEqual(fallback, Acc2#acc.state).
+
+t_rev_needs_body_falls_back(_) ->
+    mock_rev_cleanup(),
+    #acc{workers = [W1, W2, W3]} = Acc0 = rev_acc(2),
+    {stop, Acc1} = handle_rev_message({error, needs_body}, W1, Acc0),
+    ?assertEqual(fallback, Acc1#acc.state),
+    ?assert(meck:called(fabric_util, cleanup, [[W2, W3]])),
+    % Before the quorum, even after agreeing replies
+    {ok, Acc2} = handle_rev_message(?REV_A, W1, rev_acc(3)),
+    {stop, Acc3} = handle_rev_message({error, needs_body}, W2, Acc2),
+    ?assertEqual(fallback, Acc3#acc.state).
+
+% A node still running a release without fabric_rpc:get_doc_rev/3 exits
+t_rev_exit_falls_back(_) ->
+    mock_rev_cleanup(),
+    #acc{workers = [W1 | _]} = Acc0 = rev_acc(2),
+    Undef = {rexi_EXIT, {undef, [{fabric_rpc, get_doc_rev, 3, []}]}},
+    {stop, Acc1} = handle_rev_message(Undef, W1, Acc0),
+    ?assertEqual(fallback, Acc1#acc.state).
+
+t_rev_down_workers(_) ->
+    mock_rev_cleanup(),
+    Acc0 = rev_acc(2),
+    Down = fun(Node) -> {rexi_DOWN, nil, {nil, Node}, nil} end,
+    {ok, Acc1} = handle_rev_message(Down('n1@h'), nil, Acc0),
+    ?assertEqual(2, length(Acc1#acc.workers)),
+    {stop, Acc2} = handle_rev_message(Down('n2@h'), nil, Acc1),
+    ?assertEqual(fallback, Acc2#acc.state).
+
+t_rev_unreachable_quorum_falls_back(_) ->
+    mock_rev_cleanup(),
+    #acc{workers = [W1 | _]} = Acc0 = rev_acc(3),
+    {ok, Acc1} = handle_rev_message(?REV_A, W1, Acc0),
+    {stop, Acc2} = handle_rev_message({rexi_DOWN, nil, {nil, 'n2@h'}, nil}, nil, Acc1),
+    ?assertEqual(fallback, Acc2#acc.state).
+
+mock_go_rev() ->
+    meck:expect(couch_stats, increment_counter, fun(_) -> ok end),
+    meck:expect(fabric_util, submit_jobs, fun(_, _, _) -> [] end),
+    meck:expect(fabric_util, create_monitors, fun(_) -> ok end),
+    meck:expect(fabric_util, cleanup, fun(_) -> ok end),
+    meck:expect(rexi_monitor, stop, fun(_) -> ok end),
+    meck:expect(mem3, shards, fun(_, _) -> [] end),
+    meck:expect(mem3, n, fun(_) -> 3 end),
+    meck:expect(mem3, quorum, fun(_) -> 2 end).
+
+t_go_rev_quorum(_) ->
+    mock_go_rev(),
+    Deleted = {ok, {{3, [<<"c">>]}, true}},
+    meck:expect(fabric_util, recv, fun(_, _, _, _, _) ->
+        {ok, #acc{state = r_met, q_reply = Deleted}}
+    end),
+    ?assertEqual({not_found, deleted}, go_rev("test", "one", [])),
+    ?assertEqual(Deleted, go_rev("test", "one", [deleted])),
+    ?assert(meck:called(couch_stats, increment_counter, [[fabric, doc_rev, quorum]])),
+    ?assertNot(meck:called(couch_stats, increment_counter, [[fabric, doc_rev, fallback]])).
+
+t_go_rev_fallback(_) ->
+    mock_go_rev(),
+    Doc = #doc{id = <<"one">>, revs = {2, [<<"b">>, <<"a">>]}},
+    meck:expect(
+        fabric_util,
+        recv,
+        5,
+        meck:seq([
+            {ok, #acc{state = fallback}},
+            {ok, #acc{
+                state = r_met,
+                replies = [fabric_util:kv({ok, Doc}, 2)],
+                q_reply = {ok, Doc}
+            }}
+        ])
+    ),
+    ?assertEqual({ok, {{2, [<<"b">>, <<"a">>]}, false}}, go_rev("test", "one", [])),
+    ?assertEqual(2, meck:num_calls(fabric_util, recv, 5)),
+    ?assert(meck:called(couch_stats, increment_counter, [[fabric, doc_rev, fallback]])).
+
+% A fallback signal arriving just before the deadline leaves the fallback the
+% remaining time only, not a full request timeout of its own.
+t_go_rev_fallback_within_deadline(_) ->
+    mock_go_rev(),
+    meck:expect(fabric_util, request_timeout, fun() -> 200 end),
+    Self = self(),
+    meck:expect(fabric_util, recv, fun(_, _, Fun, _, Timeout) ->
+        Self ! {recv_timeout, Timeout},
+        case erlang:fun_info(Fun, name) of
+            {name, handle_rev_message} ->
+                timer:sleep(150),
+                {ok, #acc{state = fallback}};
+            _ ->
+                {timeout, #acc{workers = []}}
+        end
+    end),
+    ?assertEqual({error, timeout}, go_rev("test", "one", [])),
+    meck:delete(fabric_util, request_timeout, 0),
+    receive
+        {recv_timeout, First} -> ?assert(First > 150 andalso First =< 200)
+    end,
+    receive
+        {recv_timeout, Second} -> ?assert(Second =< 50)
+    end.
+
+t_go_rev_timeout_does_not_fall_back(_) ->
+    mock_go_rev(),
+    meck:expect(fabric_util, recv, fun(_, _, _, _, _) -> {timeout, #acc{workers = []}} end),
+    ?assertEqual({error, timeout}, go_rev("test", "one", [])),
+    ?assertEqual(1, meck:num_calls(fabric_util, recv, 5)).
 
 -endif.

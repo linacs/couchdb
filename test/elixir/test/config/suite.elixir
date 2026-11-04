@@ -213,6 +213,21 @@
     "design doc path",
     "design doc path with slash in db name"
   ],
+  "DocHeadWithoutBodyTest": [
+    "HEAD answers 304 to the ETag of the current revision only",
+    "HEAD answers with the headers of GET but Content-Length, body unread",
+    "HEAD in _users answers each user as GET does",
+    "HEAD in a _replicator db answers each user the revision GET shows",
+    "HEAD in a db restricted to its members answers as GET does",
+    "HEAD keeps the connection open without a Content-Length",
+    "HEAD on a _local doc reads the document",
+    "HEAD on a deleted or missing doc answers 404 like GET",
+    "HEAD on the design doc of _users answers as GET does",
+    "HEAD over HTTP/1.0 keeps the connection alive as GET does",
+    "HEAD reads the document while the option is off",
+    "HEAD with any other query parameter reads the document",
+    "HEAD with r takes the revision path"
+  ],
   "ErlangViewsTest": [
     "Erlang map function",
     "Erlang reduce function",

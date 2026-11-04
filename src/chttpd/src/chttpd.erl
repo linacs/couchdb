@@ -53,6 +53,7 @@
     start_chunked_response/3,
     send_chunk/2,
     start_response_length/4,
+    start_response/3,
     send/2,
     start_json_response/2,
     start_json_response/3,
@@ -903,6 +904,15 @@ verify_is_server_admin(#httpd{user_ctx = #user_ctx{roles = Roles}}) ->
 start_response_length(#httpd{mochi_req = MochiReq} = Req, Code, Headers0, Length) ->
     Headers1 = basic_headers(Req, Headers0),
     Resp = handle_response(Req, Code, Headers1, Length, start_response_length),
+    case MochiReq:get(method) of
+        'HEAD' -> throw({http_head_abort, Resp});
+        _ -> ok
+    end,
+    {ok, Resp}.
+
+start_response(#httpd{mochi_req = MochiReq} = Req, Code, Headers0) ->
+    Headers1 = basic_headers(Req, Headers0),
+    Resp = handle_response(Req, Code, Headers1, undefined, start_response),
     case MochiReq:get(method) of
         'HEAD' -> throw({http_head_abort, Resp});
         _ -> ok

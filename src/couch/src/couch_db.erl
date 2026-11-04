@@ -79,6 +79,7 @@
     open_doc_revs/4,
     open_doc_int/3,
     get_doc_info/2,
+    get_doc_rev/2,
     get_full_doc_info/2,
     get_full_doc_infos/2,
     get_missing_revs/2,
@@ -401,6 +402,37 @@ get_doc_info(Db, Id) ->
         Else ->
             Else
     end.
+
+% The revision path and deleted flag open_doc/3 would return for the winning
+% revision, read from the id tree only. When an after_doc_read hook may hide
+% the document or rewrite its revision, the body must be read to answer.
+get_doc_rev(_Db, <<?LOCAL_DOC_PREFIX, _/binary>>) ->
+    {error, needs_body};
+get_doc_rev(Db, Id) ->
+    case has_after_doc_read(Db) of
+        true ->
+            {error, needs_body};
+        false ->
+            case get_full_doc_info(Db, Id) of
+                #full_doc_info{rev_tree = RevTree} = FullDocInfo ->
+                    #doc_info{revs = [#rev_info{rev = Rev, deleted = Deleted, body_sp = Bp} | _]} =
+                        couch_doc:to_doc_info(FullDocInfo),
+                    {[{_, RevPath}], []} = couch_key_tree:get(RevTree, [Rev]),
+                    {ok, {stem_rev_path(Db, Bp, RevPath), Deleted}};
+                not_found ->
+                    {not_found, missing}
+            end
+    end.
+
+% Matches the stemming make_doc/5 applies to the revisions of the doc it reads
+stem_rev_path(_Db, nil, RevPath) ->
+    RevPath;
+stem_rev_path(Db, _Bp, {Pos, Revs}) ->
+    {Pos, lists:sublist(Revs, 1, get_revs_limit(Db))}.
+
+has_after_doc_read(Db) ->
+    is_function(get_after_doc_read_fun(Db)) orelse
+        couch_epi:is_configured(couch_epi:get_handle(couch_db), after_doc_read, 2).
 
 get_full_doc_info(Db, Id) ->
     [Result] = get_full_doc_infos(Db, [Id]),

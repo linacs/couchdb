@@ -888,6 +888,11 @@ db_req(#httpd{path_parts = [_DbName, <<"_local">>, Name]} = Req, Db) ->
     db_doc_req(Req, Db, <<"_local/", Name/binary>>);
 db_req(#httpd{path_parts = [_DbName, <<"_local">> | _Rest]}, _Db) ->
     throw({bad_request, <<"_local documents do not accept attachments.">>});
+db_req(#httpd{method = 'GET', original_method = 'HEAD', path_parts = [_, DocId]} = Req, Db) ->
+    case doc_head_without_body(Req, DocId) of
+        true -> send_doc_head(Req, Db, DocId);
+        false -> db_doc_req(Req, Db, DocId)
+    end;
 db_req(#httpd{path_parts = [_, DocId]} = Req, Db) ->
     db_doc_req(Req, Db, DocId);
 db_req(#httpd{method = 'DELETE', path_parts = [_, DocId | FileNameParts]} = Req, Db) ->
@@ -1224,6 +1229,35 @@ db_doc_req(#httpd{method = 'COPY', user_ctx = Ctx} = Req, Db, SourceDocId) ->
     );
 db_doc_req(Req, _Db, _DocId) ->
     send_method_not_allowed(Req, "DELETE,GET,HEAD,POST,PUT,COPY").
+
+% Any other query parameter can change the status, the ETag or the headers a
+% GET would answer with, so those requests read the document as before.
+doc_head_without_body(_Req, <<?LOCAL_DOC_PREFIX, _/binary>>) ->
+    false;
+doc_head_without_body(Req, _DocId) ->
+    chttpd_util:get_chttpd_config_boolean("doc_head_without_body", false) andalso
+        lists:all(fun({Key, _}) -> Key =:= "r" end, chttpd:qs(Req)).
+
+% Answers a HEAD with the status and headers of the GET it stands for, the
+% ETag computed from the winning revision, and no Content-Length, which only
+% the body could give.
+send_doc_head(Req, Db, DocId) ->
+    #doc_query_args{options = Options} = parse_doc_query(Req),
+    case fabric:get_doc_rev(Db, DocId, [{user_ctx, Req#httpd.user_ctx} | Options]) of
+        {ok, {{Pos, [Rev | _]}, false}} ->
+            chttpd_stats:incr_reads(),
+            Etag = couch_httpd:doc_etag(DocId, nil, {Pos, Rev}),
+            chttpd:etag_respond(Req, Etag, fun() ->
+                Headers = [
+                    {"Cache-Control", "must-revalidate"},
+                    {"Content-Type", "application/json"},
+                    {"ETag", Etag}
+                ],
+                chttpd:start_response(Req, 200, couch_httpd:http_1_0_keep_alive(Req, Headers))
+            end);
+        Error ->
+            throw(Error)
+    end.
 
 send_doc(Req, Doc, Options) ->
     case Doc#doc.meta of
