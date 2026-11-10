@@ -163,12 +163,129 @@ defmodule DigestReadsTest do
     assert digest.fallback == 0
   end
 
+  @tag :with_db
+  test "GET of an attachment answers what reading every copy answers", context do
+    db_name = context[:db_name]
+    rev = create_doc(db_name, "doc", %{value: String.duplicate("x", 20_000)})
+    text = String.duplicate("hello ", 1_000)
+    rev = put_attachment(db_name, "doc", "a.txt", rev, "text/plain", text)
+    binary = :crypto.strong_rand_bytes(300)
+    rev = put_attachment(db_name, "doc", "b.bin", rev, "application/octet-stream", binary)
+    gone = create_doc(db_name, "gone", %{})
+    gone = put_attachment(db_name, "gone", "a.txt", gone, "text/plain", "bye")
+    Couch.delete("/#{db_name}/gone", query: %{rev: gone, w: 3})
+    etag = Couch.get("/#{db_name}/doc/b.bin").headers.hdrs["etag"]
+
+    headers = [
+      [],
+      ["Accept-Encoding": "gzip"],
+      [Range: "bytes=0-9"],
+      [Range: "bytes=0-4,10-14"],
+      ["If-None-Match": etag]
+    ]
+
+    reads =
+      for(
+        path <- ["doc/a.txt", "doc/b.bin"],
+        method <- [:get, :head],
+        h <- headers,
+        do: {method, path, h}
+      ) ++
+        for(path <- ["doc/none.txt", "gone/a.txt", "missing/a.txt"], do: {:get, path, []})
+
+    read = fn {method, path, h} ->
+      comparable(apply(Couch, method, ["/#{db_name}/#{path}", [headers: h]]))
+    end
+
+    set_config({"fabric", "digest_reads", "false"})
+    {expected, off} = counting_all(fn -> Enum.map(reads, read) end)
+    assert off == %{quorum: 0, hedge: 0, fallback: 0}
+    assert {200, _, ^text} = Enum.at(expected, 0)
+    assert {200, _, ^binary} = Enum.at(expected, 10)
+    set_config(@option)
+
+    for {r, every_copy} <- Enum.zip(reads, expected) do
+      {resp, quorum} = counting(:quorum, fn -> read.(r) end)
+      assert quorum == 1, "#{inspect(r)} did not read one copy"
+      assert resp == every_copy, inspect(r)
+    end
+
+    {resp, digest} =
+      counting_all(fn -> Couch.get("/#{db_name}/doc/b.bin", query: %{rev: rev}) end)
+
+    assert resp.status_code == 200
+    assert digest == %{quorum: 0, hedge: 0, fallback: 0}
+  end
+
+  @tag :with_db
+  test "GET of an attachment keeps its ETag while only the document changes", context do
+    db_name = context[:db_name]
+
+    for option <- ["false", "true"] do
+      set_config({"fabric", "digest_reads", option})
+      id = "doc-#{option}"
+      rev = create_doc(db_name, id, %{n: 0})
+      put_attachment(db_name, id, "a.txt", rev, "text/plain", "hello")
+      etag = Couch.get("/#{db_name}/#{id}/a.txt").headers.hdrs["etag"]
+      if_none_match = [headers: ["If-None-Match": etag]]
+
+      doc = Couch.get("/#{db_name}/#{id}").body
+      resp = Couch.put("/#{db_name}/#{id}", body: Map.put(doc, "n", 1), query: %{w: 3})
+      assert resp.status_code in [201, 202]
+
+      assert Couch.get("/#{db_name}/#{id}/a.txt", if_none_match).status_code == 304,
+             option
+
+      put_attachment(db_name, id, "a.txt", resp.body["rev"], "text/plain", "hello again")
+      resp = Couch.get("/#{db_name}/#{id}/a.txt", if_none_match)
+      assert {resp.status_code, resp.body} == {200, "hello again"}, option
+    end
+  end
+
   # Every copy holds the revision before the test reads it, so that no repair
   # nor hedge runs behind its counters.
   defp create_doc(db_name, id, body) do
     resp = Couch.put("/#{db_name}/#{id}", body: body, query: %{w: 3})
     assert resp.status_code in [201, 202]
     resp.body["rev"]
+  end
+
+  defp put_attachment(db_name, id, name, rev, type, data) do
+    resp =
+      Couch.put("/#{db_name}/#{id}/#{name}",
+        query: %{rev: rev, w: 3},
+        headers: ["Content-Type": type],
+        body: data
+      )
+
+    assert resp.status_code in [201, 202]
+    resp.body["rev"]
+  end
+
+  # A multipart answer draws its boundary at random
+  defp comparable(resp) do
+    hdrs =
+      Map.take(resp.headers.hdrs, [
+        "accept-ranges",
+        "cache-control",
+        "content-encoding",
+        "content-length",
+        "content-range",
+        "content-type",
+        "etag",
+        "transfer-encoding"
+      ])
+
+    case Regex.run(~r/boundary="?([^";]+)/, hdrs["content-type"] || "") do
+      [_, boundary] ->
+        unboundary = &String.replace(&1, boundary, "BOUNDARY")
+
+        {resp.status_code, Map.new(hdrs, fn {k, v} -> {k, unboundary.(v)} end),
+         unboundary.(resp.body)}
+
+      nil ->
+        {resp.status_code, hdrs, resp.body}
+    end
   end
 
   defp counting(counter, fun) do

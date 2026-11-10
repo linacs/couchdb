@@ -12,7 +12,7 @@
 
 -module(fabric_doc_open).
 
--export([go/3, go_rev/3]).
+-export([go/3, go_rev/3, go_atts/3]).
 
 -include_lib("mem3/include/mem3.hrl").
 -include_lib("couch/include/couch_db.hrl").
@@ -29,7 +29,7 @@
 
 -record(revs_acc, {
     id,
-    body_options,
+    body_job,
     order,
     workers,
     r,
@@ -115,33 +115,50 @@ go_rev(DbName, Id, Options) ->
             Error
     end.
 
+% The body comes from the nearest copy, only the revisions from the others.
+go_digest(DbName, Id, Options) ->
+    BodyJob = {open_doc, [Id, [deleted | Options]]},
+    digest_quorum(DbName, Id, Options, BodyJob, fun(Reply, Votes) ->
+        NodeRevs = [
+            {N, [{Pos, Rev}]}
+         || {#shard{node = N}, {ok, {{Pos, [Rev | _]}, _}}} <- Votes
+        ],
+        read_repair(#acc{
+            dbname = DbName,
+            replies = fabric_util:update_counter(Reply, 1, []),
+            node_revs = NodeRevs
+        })
+    end).
+
+% As go_digest/3, the nearest copy reading only the attachments. A doc without
+% its body must never reach read_repair/1, which would store it as it is.
+go_atts(DbName, Id, Options) ->
+    case digest_read(DbName, Id, Options) andalso lists:all(fun atts_option/1, Options) of
+        true ->
+            BodyJob = {get_doc_atts, [Id, Options]},
+            digest_quorum(DbName, Id, Options, BodyJob, fun(_Reply, _Votes) ->
+                repair_by_reading(DbName, Id, Options)
+            end);
+        false ->
+            go(DbName, Id, Options)
+    end.
+
 % Without a body to write back, the copies are read whole again, waiting for
 % every one: a quorum of copies that agree would stop before hearing the one
 % behind.
 repair_by_reading(DbName, Id, Options) ->
     go(DbName, Id, [{r, mem3:n(DbName)} | Options], fabric_util:request_timeout()).
 
-% The body comes from the nearest copy, only the revisions from the others.
-go_digest(DbName, Id, Options) ->
+digest_quorum(DbName, Id, Options, BodyJob, Repair) ->
     Deadline = deadline(fabric_util:request_timeout()),
-    case revs_quorum(DbName, Id, Options, [deleted | Options], Deadline) of
+    case revs_quorum(DbName, Id, Options, BodyJob, Deadline) of
         {ok, #revs_acc{q_reply = {not_found, missing}}} ->
             couch_stats:increment_counter([fabric, digest_read, quorum]),
             {not_found, missing};
         {ok, #revs_acc{votes = Votes} = Acc} ->
             couch_stats:increment_counter([fabric, digest_read, quorum]),
             Reply = quorum_body(Acc),
-            NodeRevs = [
-                {N, [{Pos, Rev}]}
-             || {#shard{node = N}, {ok, {{Pos, [Rev | _]}, _}}} <- Votes
-            ],
-            repair_in_background(Acc, fun() ->
-                read_repair(#acc{
-                    dbname = DbName,
-                    replies = fabric_util:update_counter(Reply, 1, []),
-                    node_revs = NodeRevs
-                })
-            end),
+            repair_in_background(Acc, fun() -> Repair(Reply, Votes) end),
             format_reply(Reply, not lists:member(deleted, Options));
         fallback ->
             couch_stats:increment_counter([fabric, digest_read, fallback]),
@@ -171,6 +188,12 @@ digest_option(Option) ->
         ejson_body
     ]).
 
+% atts_since, for one, would stub attachments the copy reading them returns whole
+atts_option({Key, _}) ->
+    lists:member(Key, [user_ctx, io_priority, r]);
+atts_option(_Option) ->
+    false.
+
 % The after_doc_read hooks of _users and _replicator, and _local docs, need
 % the body: every copy would answer needs_body.
 rev_path_allowed(_DbName, <<?LOCAL_DOC_PREFIX, _/binary>>) ->
@@ -178,23 +201,23 @@ rev_path_allowed(_DbName, <<?LOCAL_DOC_PREFIX, _/binary>>) ->
 rev_path_allowed(DbName, _Id) ->
     not (fabric_util:is_users_db(DbName) orelse fabric_util:is_replicator_db(DbName)).
 
-revs_quorum(DbName, Id, Options, BodyOptions, Deadline) ->
+revs_quorum(DbName, Id, Options, BodyJob, Deadline) ->
     Shards = mem3:shards(DbName, Id),
     {BodyWorker, Workers, HedgeAt} =
-        case BodyOptions of
+        case BodyJob of
             none ->
                 {undefined, fabric_util:submit_jobs(Shards, get_doc_rev, [Id, Options]), infinity};
-            _ ->
+            {BodyHandler, BodyArgs} ->
                 {Local, SameZone, OtherZone} = mem3:group_by_proximity(Shards),
                 [Nearest | Others] = Local ++ SameZone ++ OtherZone,
-                [Body] = fabric_util:submit_jobs([Nearest], open_doc, [Id, BodyOptions]),
+                [Body] = fabric_util:submit_jobs([Nearest], BodyHandler, BodyArgs),
                 RevWorkers = fabric_util:submit_jobs(Others, get_doc_rev, [Id, Options]),
                 HedgeMsec = config:get_integer("fabric", "digest_read_hedge_ms", 50),
                 {Body, [Body | RevWorkers], deadline(HedgeMsec)}
         end,
     Acc0 = #revs_acc{
         id = Id,
-        body_options = BodyOptions,
+        body_job = BodyJob,
         order = Workers,
         workers = Workers,
         r = min(mem3:n(DbName), fabric_util:r_from_opts(DbName, Options)),
@@ -317,13 +340,11 @@ wait_or_hedge(#revs_acc{workers = []} = Acc) ->
 wait_or_hedge(Acc) ->
     {ok, Acc}.
 
-hedge(#revs_acc{q_reply = QuorumVote, votes = Votes} = Acc) ->
+hedge(#revs_acc{q_reply = QuorumVote, votes = Votes, body_job = {Handler, Args}} = Acc) ->
     case [W || W <- Acc#revs_acc.order, lists:member({W, QuorumVote}, Votes)] of
         [Nearest | _] ->
             couch_stats:increment_counter([fabric, digest_read, hedge]),
-            [Hedge] = fabric_util:submit_jobs(
-                [Nearest], open_doc, [Acc#revs_acc.id, Acc#revs_acc.body_options]
-            ),
+            [Hedge] = fabric_util:submit_jobs([Nearest], Handler, Args),
             Workers = [Hedge | Acc#revs_acc.workers],
             Acc#revs_acc{state = r_met, hedge_worker = Hedge, workers = Workers};
         [] ->
@@ -369,10 +390,10 @@ fall_back(#revs_acc{workers = Workers} = Acc) ->
     {stop, Acc#revs_acc{workers = [], state = fallback}}.
 
 % Each worker is logged under the job it runs
-log_timeout(#revs_acc{body_options = [_ | _], workers = Workers} = Acc) ->
+log_timeout(#revs_acc{body_job = {Handler, _}, workers = Workers} = Acc) ->
     IsBody = fun(W) -> W =:= Acc#revs_acc.body_worker orelse W =:= Acc#revs_acc.hedge_worker end,
     {BodyWorkers, RevWorkers} = lists:partition(IsBody, Workers),
-    fabric_util:log_timeout([{"open_doc", BodyWorkers}, {"get_doc_rev", RevWorkers}]);
+    fabric_util:log_timeout([{atom_to_list(Handler), BodyWorkers}, {"get_doc_rev", RevWorkers}]);
 log_timeout(#revs_acc{workers = Workers}) ->
     fabric_util:log_timeout(Workers, "get_doc_rev").
 
@@ -594,7 +615,12 @@ open_doc_test_() ->
                 ?TDEF_FE(t_go_digest_repairs_a_late_body),
                 ?TDEF_FE(t_go_digest_fallback),
                 ?TDEF_FE(t_go_digest_hedge_timer),
-                ?TDEF_FE(t_go_digest_timeout_logs_each_job)
+                ?TDEF_FE(t_go_digest_timeout_logs_each_job),
+                ?TDEF_FE(t_go_atts_quorum),
+                ?TDEF_FE(t_go_atts_repairs_from_whole_docs),
+                ?TDEF_FE(t_go_atts_fallback_reads_the_doc),
+                ?TDEF_FE(t_go_atts_hedge_reads_the_atts),
+                ?TDEF_FE(t_go_atts_options)
             ]
         }
     }.
@@ -981,6 +1007,7 @@ t_get_doc_info(_) ->
 
 -define(DOC_A, {ok, #doc{id = <<"one">>, revs = {2, [<<"a2">>, <<"a1">>]}}}).
 -define(DOC_B, {ok, #doc{id = <<"one">>, revs = {1, [<<"a1">>]}}}).
+-define(ATTS_A, {ok, #doc{id = <<"one">>, revs = {2, [<<"a2">>, <<"a1">>]}, body = []}}).
 
 rev_acc(R) ->
     Workers = [
@@ -992,7 +1019,7 @@ rev_acc(R) ->
 % The first copy is asked for the body, the two others for their revisions
 digest_acc(R) ->
     #revs_acc{workers = [Body | _]} = Acc = rev_acc(R),
-    Acc#revs_acc{body_worker = Body, id = <<"one">>, body_options = [deleted]}.
+    Acc#revs_acc{body_worker = Body, id = <<"one">>, body_job = {open_doc, [<<"one">>, [deleted]]}}.
 
 mock_rev_cleanup() ->
     meck:expect(fabric_util, cleanup, fun(_) -> ok end).
@@ -1474,5 +1501,119 @@ t_go_digest_timeout_logs_each_job(_) ->
     Expected = [["get_doc_rev", 'n3@h', undefined], ["open_doc", 'n1@h', undefined]],
     ?assertEqual(Expected, lists:sort(Logged)),
     ?assertEqual(1, meck:num_calls(couch_stats, increment_counter, [[fabric, worker, timeouts]])).
+
+t_go_atts_quorum(_) ->
+    [S1, S2, S3] = mock_digest(),
+    meck:expect(fabric_util, recv, fun(_, _, _, _, _) ->
+        Replies = [fabric_util:kv(?REV_A, 3)],
+        {ok, #revs_acc{state = done, q_reply = ?REV_A, bodies = [?ATTS_A], replies = Replies}}
+    end),
+    ?assertEqual(?ATTS_A, go_atts(<<"db">>, <<"one">>, [])),
+    ?assert(meck:called(fabric_util, submit_jobs, [[S1], get_doc_atts, [<<"one">>, []]])),
+    ?assert(meck:called(fabric_util, submit_jobs, [[S2, S3], get_doc_rev, [<<"one">>, []]])),
+    ?assertNot(meck:called(fabric_util, submit_jobs, ['_', open_doc, '_'])),
+    ?assert(meck:called(couch_stats, increment_counter, [[fabric, digest_read, quorum]])),
+    meck:expect(fabric_util, recv, fun(_, _, _, _, _) ->
+        Vote = {ok, {{3, [<<"c">>]}, true}},
+        Tombstone = {ok, #doc{id = <<"one">>, revs = {3, [<<"c">>]}, body = [], deleted = true}},
+        {ok, #revs_acc{
+            state = done, q_reply = Vote, bodies = [Tombstone], replies = [fabric_util:kv(Vote, 3)]
+        }}
+    end),
+    ?assertEqual({not_found, deleted}, go_atts(<<"db">>, <<"one">>, [])).
+
+% The quorum's doc has no body to write back: the copies are read whole again,
+% the one behind included even when it answers last, and repaired as open_doc
+% repairs them.
+t_go_atts_repairs_from_whole_docs(_) ->
+    [S1, S2, S3] = mock_digest(),
+    meck:expect(fabric, update_docs, fun(_, _, _) -> {ok, []} end),
+    meck:expect(fabric_util, recv, fun(Workers, _, Fun, Acc0, _) ->
+        case erlang:fun_info(Fun, name) of
+            {name, handle_rev_message} ->
+                {ok, #revs_acc{
+                    state = done,
+                    q_reply = ?REV_A,
+                    bodies = [?ATTS_A],
+                    replies = [fabric_util:kv(?REV_A, 2), fabric_util:kv(?REV_B, 1)],
+                    votes = [{S1, ?REV_A}, {S2, ?REV_A}, {S3, ?REV_B}]
+                }};
+            _ ->
+                behind_answers_last(Fun, Workers, Acc0)
+        end
+    end),
+    ?assertEqual(?ATTS_A, go_atts(<<"db">>, <<"one">>, [])),
+    meck:wait(fabric, update_docs, '_', 1000),
+    ?assert(meck:called(fabric_util, submit_jobs, ['_', open_doc, [<<"one">>, [deleted, {r, 3}]]])),
+    {ok, DocA} = ?DOC_A,
+    Repaired = meck:capture(first, fabric, update_docs, '_', 2),
+    ?assert(lists:member(DocA, Repaired)),
+    ?assertEqual([], [D || #doc{body = []} = D <- Repaired]).
+
+t_go_atts_fallback_reads_the_doc(_) ->
+    mock_digest(),
+    meck:expect(fabric_util, recv, fun(_, _, Fun, _, _) ->
+        case erlang:fun_info(Fun, name) of
+            {name, handle_rev_message} ->
+                {ok, #revs_acc{state = fallback}};
+            _ ->
+                {ok, #acc{state = r_met, replies = [fabric_util:kv(?DOC_A, 3)], q_reply = ?DOC_A}}
+        end
+    end),
+    ?assertEqual(?DOC_A, go_atts(<<"db">>, <<"one">>, [])),
+    ?assert(meck:called(fabric_util, submit_jobs, ['_', open_doc, [<<"one">>, [deleted]]])),
+    ?assertEqual(2, meck:num_calls(fabric_util, recv, 5)),
+    ?assert(meck:called(couch_stats, increment_counter, [[fabric, digest_read, fallback]])).
+
+t_go_atts_hedge_reads_the_atts(_) ->
+    mock_digest(),
+    meck:expect(fabric_util, recv, fun(Workers, _, Fun, Acc0, _) ->
+        case Acc0#revs_acc.hedge_worker of
+            undefined ->
+                [_Body, W2, W3] = Workers,
+                {ok, Acc1} = Fun(?REV_A, W2, Acc0),
+                {ok, Acc2} = Fun(?REV_A, W3, Acc1),
+                {timeout, Acc2};
+            Hedge ->
+                {stop, Acc1} = Fun(?ATTS_A, Hedge, Acc0),
+                {ok, Acc1}
+        end
+    end),
+    ?assertEqual(?ATTS_A, go_atts(<<"db">>, <<"one">>, [])),
+    ?assert(meck:called(couch_stats, increment_counter, [[fabric, digest_read, hedge]])),
+    ?assertEqual(2, meck:num_calls(fabric_util, submit_jobs, ['_', get_doc_atts, '_'])),
+    ?assertNot(meck:called(fabric_util, submit_jobs, ['_', open_doc, '_'])).
+
+% Only the caller's identity, its quorum and its priority leave the nearest
+% copy reading the attachments; anything else reads as open_doc/3 does.
+t_go_atts_options(_) ->
+    mock_digest(),
+    meck:expect(fabric_util, recv, fun(_, _, Fun, _, _) ->
+        case erlang:fun_info(Fun, name) of
+            {name, handle_rev_message} ->
+                Replies = [fabric_util:kv(?REV_A, 3)],
+                {ok, #revs_acc{
+                    state = done, q_reply = ?REV_A, bodies = [?DOC_A], replies = Replies
+                }};
+            _ ->
+                {ok, #acc{state = r_met, replies = [fabric_util:kv(?DOC_A, 3)], q_reply = ?DOC_A}}
+        end
+    end),
+    Allowed = [{user_ctx, #user_ctx{}}, {r, "2"}, {io_priority, {interactive, <<"db">>}}],
+    go_atts(<<"db">>, <<"one">>, Allowed),
+    ?assert(meck:called(fabric_util, submit_jobs, ['_', get_doc_atts, [<<"one">>, Allowed]])),
+    ReadsTheDoc = fun(DbName, Options) ->
+        meck:reset(fabric_util),
+        go_atts(DbName, <<"one">>, Options),
+        ?assertNot(meck:called(fabric_util, submit_jobs, ['_', get_doc_atts, '_'])),
+        ?assert(meck:called(fabric_util, submit_jobs, ['_', open_doc, '_']))
+    end,
+    [
+        ReadsTheDoc(<<"db">>, [O])
+     || O <- [{atts_since, [{1, <<"a1">>}]}, conflicts, deleted, latest]
+    ],
+    ReadsTheDoc(<<"_users">>, []),
+    meck:expect(config, get_boolean, fun(_, _, Default) -> Default end),
+    ReadsTheDoc(<<"db">>, []).
 
 -endif.

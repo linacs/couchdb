@@ -44,6 +44,7 @@
     open_revs/3, open_revs/4,
     get_doc_info/3,
     get_doc_rev/3,
+    get_doc_atts/3,
     get_full_doc_info/3,
     get_missing_revs/2, get_missing_revs/3,
     update_doc/3,
@@ -334,6 +335,20 @@ get_doc_info(DbName, Id, Options) ->
     | {error, any() | any()}.
 get_doc_rev(DbName, Id, Options) ->
     fabric_doc_open:go_rev(dbname(DbName), docid(Id), opts(Options)).
+
+%% @doc Retrieves the doc open_doc/3 would return, for a caller that reads
+%% only its attachments and revisions: its body may be missing. With
+%% [fabric] digest_reads on, only the nearest copy reads the attachments, the
+%% others answer with their revisions, and none decodes the body; a repair or
+%% a fallback reads the whole document, as open_doc/3 does.
+-spec get_doc_atts(dbname(), docid(), [option()]) ->
+    {ok, #doc{}}
+    | {not_found, missing | deleted}
+    | {timeout, any()}
+    | {error, any()}
+    | {error, any() | any()}.
+get_doc_atts(DbName, Id, Options) ->
+    fabric_doc_open:go_atts(dbname(DbName), docid(Id), opts(Options)).
 
 %% @doc Retrieves a full information on a document with a given id
 -spec get_full_doc_info(dbname(), docid(), [options()]) ->
