@@ -80,6 +80,7 @@
     open_doc_int/3,
     get_doc_info/2,
     get_doc_rev/2,
+    get_doc_atts/2,
     get_full_doc_info/2,
     get_full_doc_infos/2,
     get_missing_revs/2,
@@ -404,11 +405,34 @@ get_doc_info(Db, Id) ->
     end.
 
 % The revision path and deleted flag open_doc/3 would return for the winning
-% revision, read from the id tree only. When an after_doc_read hook may hide
-% the document or rewrite its revision, the body must be read to answer.
-get_doc_rev(_Db, <<?LOCAL_DOC_PREFIX, _/binary>>) ->
-    {error, needs_body};
+% revision, read from the id tree only.
 get_doc_rev(Db, Id) ->
+    case winning_leaf(Db, Id) of
+        {ok, {RevPath, Deleted, _Bp}} -> {ok, {RevPath, Deleted}};
+        Else -> Else
+    end.
+
+% The winning revision open_doc/3 would return, with its attachments but not
+% its body, which is left compressed on disk.
+get_doc_atts(Db, Id) ->
+    case winning_leaf(Db, Id) of
+        {ok, {RevPath, Deleted, Bp}} ->
+            increment_stat(Db, [couchdb, database_reads]),
+            {ok, #doc{
+                id = Id, revs = RevPath, body = [], atts = read_atts(Db, Bp), deleted = Deleted
+            }};
+        {not_found, missing} = NotFound ->
+            increment_stat(Db, [couchdb, database_reads]),
+            NotFound;
+        {error, needs_body} = NeedsBody ->
+            NeedsBody
+    end.
+
+% When an after_doc_read hook may hide the document or rewrite its revision,
+% the body must be read to answer.
+winning_leaf(_Db, <<?LOCAL_DOC_PREFIX, _/binary>>) ->
+    {error, needs_body};
+winning_leaf(Db, Id) ->
     case has_after_doc_read(Db) of
         true ->
             {error, needs_body};
@@ -418,7 +442,7 @@ get_doc_rev(Db, Id) ->
                     #doc_info{revs = [#rev_info{rev = Rev, deleted = Deleted, body_sp = Bp} | _]} =
                         couch_doc:to_doc_info(FullDocInfo),
                     {[{_, RevPath}], []} = couch_key_tree:get(RevTree, [Rev]),
-                    {ok, {stem_rev_path(Db, Bp, RevPath), Deleted}};
+                    {ok, {stem_rev_path(Db, Bp, RevPath), Deleted, Bp}};
                 not_found ->
                     {not_found, missing}
             end
@@ -2015,24 +2039,25 @@ make_doc(_Db, Id, Deleted, nil = _Bp, RevisionPath) ->
     };
 make_doc(#db{} = Db, Id, Deleted, Bp, {Pos, Revs}) ->
     RevsLimit = get_revs_limit(Db),
-    Doc0 = couch_db_engine:read_doc_body(Db, #doc{
-        id = Id,
-        revs = {Pos, lists:sublist(Revs, 1, RevsLimit)},
-        body = Bp,
-        deleted = Deleted
-    }),
-    Doc1 =
-        case Doc0#doc.atts of
-            BinAtts when is_binary(BinAtts) ->
-                Doc0#doc{
-                    atts = couch_compress:decompress(BinAtts)
-                };
-            ListAtts when is_list(ListAtts) ->
-                Doc0
-        end,
-    after_doc_read(Db, Doc1#doc{
-        atts = [couch_att:from_disk_term(Db, T) || T <- Doc1#doc.atts]
-    }).
+    #doc{atts = DiskAtts} =
+        Doc = couch_db_engine:read_doc_body(Db, #doc{
+            id = Id,
+            revs = {Pos, lists:sublist(Revs, 1, RevsLimit)},
+            body = Bp,
+            deleted = Deleted
+        }),
+    after_doc_read(Db, Doc#doc{atts = from_disk_atts(Db, DiskAtts)}).
+
+read_atts(_Db, nil) ->
+    [];
+read_atts(Db, Bp) ->
+    #doc{atts = DiskAtts} = couch_db_engine:read_doc_body(Db, #doc{body = Bp}),
+    from_disk_atts(Db, DiskAtts).
+
+from_disk_atts(Db, BinAtts) when is_binary(BinAtts) ->
+    from_disk_atts(Db, couch_compress:decompress(BinAtts));
+from_disk_atts(Db, ListAtts) when is_list(ListAtts) ->
+    [couch_att:from_disk_term(Db, T) || T <- ListAtts].
 
 after_doc_read(#db{} = Db, Doc) ->
     DocWithBody = couch_doc:with_ejson_body(Doc),

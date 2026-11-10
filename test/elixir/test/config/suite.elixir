@@ -219,6 +219,8 @@
     "GET answers what reading every copy answers",
     "GET of a _local doc, in _users or with other options reads every copy",
     "GET of a deleted or missing doc answers as reading every copy",
+    "GET of an attachment answers what reading every copy answers",
+    "GET of an attachment keeps its ETag while only the document changes",
     "GET reads every copy while the option is off",
     "GET with local_seq answers the sequence of the copy read"
   ],

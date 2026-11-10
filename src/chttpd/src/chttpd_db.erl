@@ -1645,6 +1645,20 @@ couch_doc_open(Db, DocId, Rev, Options0) ->
             end
     end.
 
+% The doc couch_doc_open/4 would open, for its attachments and revisions only:
+% its body may be missing.
+couch_doc_atts_open(Db, DocId, nil, Options0) ->
+    Options = [{user_ctx, couch_db:get_user_ctx(Db)} | Options0],
+    case fabric:get_doc_atts(Db, DocId, Options) of
+        {ok, Doc} ->
+            chttpd_stats:incr_reads(),
+            Doc;
+        Error ->
+            throw(Error)
+    end;
+couch_doc_atts_open(Db, DocId, Rev, Options) ->
+    couch_doc_open(Db, DocId, Rev, Options).
+
 get_existing_attachment(Atts, FileName) ->
     % Check if attachment exists, if not throw not_found
     case [A || A <- Atts, couch_att:fetch(name, A) == FileName] of
@@ -1670,7 +1684,7 @@ db_attachment_req(#httpd{method = 'GET', mochi_req = MochiReq} = Req, Db, DocId,
     } = parse_doc_query(Req),
     #doc{
         atts = Atts
-    } = Doc = couch_doc_open(Db, DocId, Rev, Options),
+    } = Doc = couch_doc_atts_open(Db, DocId, Rev, Options),
     Att = get_existing_attachment(Atts, FileName),
     [Type, Enc, DiskLen, AttLen, Md5] = couch_att:fetch(
         [type, encoding, disk_len, att_len, md5], Att

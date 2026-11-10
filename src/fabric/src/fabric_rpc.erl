@@ -23,6 +23,7 @@
     open_revs/3, open_revs/4,
     get_doc_info/3,
     get_doc_rev/3,
+    get_doc_atts/3,
     get_full_doc_info/3,
     get_missing_revs/2, get_missing_revs/3,
     update_docs/3
@@ -296,6 +297,9 @@ get_doc_info(DbName, DocId, Options) ->
 
 get_doc_rev(DbName, DocId, Options) ->
     with_db(DbName, Options, {couch_db, get_doc_rev, [DocId]}).
+
+get_doc_atts(DbName, DocId, Options) ->
+    with_db(DbName, Options, {couch_db, get_doc_atts, [DocId]}).
 
 get_missing_revs(DbName, IdRevsList) ->
     get_missing_revs(DbName, IdRevsList, []).

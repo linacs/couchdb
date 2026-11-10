@@ -47,6 +47,30 @@ get_doc_rev_test_() ->
         }
     }.
 
+get_doc_atts_test_() ->
+    {
+        setup,
+        fun test_util:start_couch/0,
+        fun test_util:stop_couch/1,
+        {
+            foreach,
+            fun setup/0,
+            fun teardown/1,
+            [
+                ?TDEF_FE(t_atts_match_open_doc),
+                ?TDEF_FE(t_atts_without_attachments),
+                ?TDEF_FE(t_atts_stem_like_open_doc),
+                ?TDEF_FE(t_atts_no_body_pointer_keeps_full_path),
+                ?TDEF_FE(t_atts_deleted),
+                ?TDEF_FE(t_atts_missing),
+                ?TDEF_FE(t_atts_never_decode_the_body),
+                ?TDEF_FE(t_atts_count_as_reads),
+                ?TDEF_FE(t_atts_local_doc_needs_body),
+                ?TDEF_FE(t_atts_epi_after_doc_read_needs_body)
+            ]
+        }
+    }.
+
 users_db_test_() ->
     {
         setup,
@@ -150,13 +174,121 @@ t_hooked_db_needs_body(DbName) ->
         id = <<"org.couchdb.user:alice">>,
         body = {[{<<"name">>, <<"alice">>}, {<<"type">>, <<"user">>}, {<<"roles">>, []}]}
     }),
-    ?assertEqual(
-        {error, needs_body},
-        with_db(DbName, fun(Db) -> couch_db:get_doc_rev(Db, <<"org.couchdb.user:alice">>) end)
+    lists:foreach(
+        fun(Read) ->
+            ?assertEqual(
+                {error, needs_body},
+                with_db(DbName, fun(Db) -> couch_db:Read(Db, <<"org.couchdb.user:alice">>) end)
+            )
+        end,
+        [get_doc_rev, get_doc_atts]
     ).
+
+t_atts_match_open_doc(DbName) ->
+    add_revisions(DbName, 2),
+    {ok, #doc{revs = {Pos, [Rev | _]}}} = open_doc(DbName, []),
+    update(DbName, #doc{
+        id = ?DOC_ID,
+        revs = {Pos, [Rev]},
+        body = {[{<<"big">>, binary:copy(<<"x">>, 10000)}]},
+        atts = [
+            couch_att:new([
+                {name, <<"a.txt">>}, {type, <<"text/plain">>}, {data, binary:copy(<<"a">>, 5000)}
+            ]),
+            couch_att:new([
+                {name, <<"b.bin">>}, {type, <<"app/binary">>}, {data, crypto:strong_rand_bytes(300)}
+            ])
+        ]
+    }),
+    {ok, #doc{atts = OpenAtts} = Open} = open_doc(DbName, []),
+    ?assertMatch([_, _], OpenAtts),
+    ?assertMatch([gzip, identity], [couch_att:fetch(encoding, A) || A <- OpenAtts]),
+    ?assertEqual({ok, without_body(Open)}, get_doc_atts(DbName)).
+
+t_atts_without_attachments(DbName) ->
+    add_revisions(DbName, 1),
+    {ok, #doc{atts = []} = Open} = open_doc(DbName, []),
+    ?assertEqual({ok, without_body(Open)}, get_doc_atts(DbName)).
+
+t_atts_stem_like_open_doc(DbName) ->
+    add_revisions(DbName, 10),
+    ok = with_db(DbName, fun(Db) -> couch_db:set_revs_limit(Db, 4) end),
+    {ok, #doc{revs = {10, RevIds}} = Open} = open_doc(DbName, []),
+    ?assertEqual(4, length(RevIds)),
+    ?assertEqual({ok, without_body(Open)}, get_doc_atts(DbName)).
+
+% make_doc/5 gives a revision without a body pointer no attachments and the
+% revisions it has, unstemmed
+t_atts_no_body_pointer_keeps_full_path(DbName) ->
+    add_revisions(DbName, 10),
+    ok = with_db(DbName, fun(Db) -> couch_db:set_revs_limit(Db, 4) end),
+    meck:new(couch_db_engine, [passthrough]),
+    meck:expect(couch_db_engine, open_docs, fun(Db, Ids) ->
+        [without_body_pointers(Info) || Info <- meck:passthrough([Db, Ids])]
+    end),
+    {ok, #doc{revs = {10, RevIds}, body = [], atts = []} = Open} = open_doc(DbName, []),
+    ?assertEqual(10, length(RevIds)),
+    ?assertEqual({ok, Open}, get_doc_atts(DbName)).
+
+t_atts_deleted(DbName) ->
+    add_revisions(DbName, 2),
+    {ok, #doc{revs = {Pos, [Rev | _]}}} = open_doc(DbName, []),
+    update(DbName, #doc{id = ?DOC_ID, revs = {Pos, [Rev]}, deleted = true}),
+    {ok, #doc{deleted = true} = Open} = open_doc(DbName, [deleted]),
+    ?assertEqual({ok, without_body(Open)}, get_doc_atts(DbName)).
+
+t_atts_missing(DbName) ->
+    ?assertEqual({not_found, missing}, get_doc_atts(DbName)).
+
+% Reading the doc decompresses its attachments and its body, reading its
+% attachments only them
+t_atts_never_decode_the_body(DbName) ->
+    update(DbName, #doc{
+        id = ?DOC_ID,
+        body = {[{<<"n">>, 1}]},
+        atts = [couch_att:new([{name, <<"a.txt">>}, {type, <<"text/plain">>}, {data, <<"a">>}])]
+    }),
+    meck:new(couch_compress, [passthrough]),
+    {ok, _} = get_doc_atts(DbName),
+    Atts = meck:num_calls(couch_compress, decompress, '_'),
+    meck:reset(couch_compress),
+    {ok, _} = open_doc(DbName, []),
+    ?assertEqual(Atts + 1, meck:num_calls(couch_compress, decompress, '_')).
+
+% A read open_doc/3 would have counted
+t_atts_count_as_reads(DbName) ->
+    add_revisions(DbName, 1),
+    meck:new(couch_stats, [passthrough]),
+    {ok, _} = get_doc_atts(DbName),
+    {not_found, missing} = with_db(DbName, fun(Db) -> couch_db:get_doc_atts(Db, <<"nodoc">>) end),
+    ?assertEqual(2, meck:num_calls(couch_stats, increment_counter, [[couchdb, database_reads], 1])).
+
+t_atts_local_doc_needs_body(DbName) ->
+    Id = <<"_local/doc">>,
+    update(DbName, #doc{id = Id, body = {[]}}),
+    ?assertEqual(
+        {error, needs_body}, with_db(DbName, fun(Db) -> couch_db:get_doc_atts(Db, Id) end)
+    ).
+
+t_atts_epi_after_doc_read_needs_body(DbName) ->
+    add_revisions(DbName, 1),
+    meck:new(couch_epi, [passthrough]),
+    meck:expect(couch_epi, is_configured, fun
+        (_, after_doc_read, 2) -> true;
+        (H, F, A) -> meck:passthrough([H, F, A])
+    end),
+    meck:new(couch_stats, [passthrough]),
+    ?assertEqual({error, needs_body}, get_doc_atts(DbName)),
+    ?assertNot(meck:called(couch_stats, increment_counter, [[couchdb, database_reads], '_'])).
 
 get_doc_rev(DbName) ->
     with_db(DbName, fun(Db) -> couch_db:get_doc_rev(Db, ?DOC_ID) end).
+
+get_doc_atts(DbName) ->
+    with_db(DbName, fun(Db) -> couch_db:get_doc_atts(Db, ?DOC_ID) end).
+
+without_body(Doc) ->
+    Doc#doc{body = []}.
 
 open_doc(DbName, Options) ->
     with_db(DbName, fun(Db) -> couch_db:open_doc(Db, ?DOC_ID, Options) end).
