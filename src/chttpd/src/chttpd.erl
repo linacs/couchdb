@@ -902,7 +902,7 @@ verify_is_server_admin(#httpd{user_ctx = #user_ctx{roles = Roles}}) ->
     end.
 
 start_response_length(#httpd{mochi_req = MochiReq} = Req, Code, Headers0, Length) ->
-    Headers1 = basic_headers(Req, Headers0),
+    Headers1 = basic_headers(Req, couch_httpd:http_1_0_keep_alive(Req, Headers0)),
     Resp = handle_response(Req, Code, Headers1, Length, start_response_length),
     case MochiReq:get(method) of
         'HEAD' -> throw({http_head_abort, Resp});
@@ -924,7 +924,7 @@ send(Resp, Data) ->
     {ok, Resp}.
 
 start_chunked_response(#httpd{mochi_req = MochiReq} = Req, Code, Headers0) ->
-    Headers1 = basic_headers(Req, Headers0),
+    Headers1 = basic_headers(Req, couch_httpd:http_1_0_keep_alive(Req, Headers0)),
     Resp = handle_response(Req, Code, Headers1, chunked, respond),
     case MochiReq:get(method) of
         'HEAD' -> throw({http_head_abort, Resp});
