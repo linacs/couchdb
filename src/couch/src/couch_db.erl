@@ -1142,15 +1142,15 @@ prep_and_validate_updates(
     % no existing revs are known,
     {PreppedBucket, AccErrors3} = lists:foldl(
         fun(#doc{revs = Revs} = Doc, {AccBucket, AccErrors2}) ->
-            case couch_doc:has_stubs(Doc) of
-                true ->
-                    % will throw exception
-                    couch_doc:merge_stubs(Doc, #doc{});
-                false ->
-                    ok
-            end,
             case Revs of
                 {0, []} ->
+                    case couch_doc:has_stubs(Doc) of
+                        true ->
+                            % will throw exception
+                            couch_doc:merge_stubs(Doc, #doc{});
+                        false ->
+                            ok
+                    end,
                     case validate_doc_update(Db, Doc, fun() -> nil end) of
                         ok ->
                             {[Doc | AccBucket], AccErrors2};

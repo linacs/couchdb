@@ -43,7 +43,9 @@ couch_db_doc_test_() ->
                 [
                     fun should_truncate_number_of_revisions/1,
                     fun should_raise_bad_request_on_invalid_rev/1,
-                    fun should_allow_access_in_doc_keys_test/1
+                    fun should_allow_access_in_doc_keys_test/1,
+                    fun should_conflict_on_stub_update_of_absent_doc/1,
+                    fun should_refuse_stub_on_new_doc/1
                 ]
             }
         }
@@ -80,6 +82,26 @@ should_allow_access_in_doc_keys_test(_DbName) ->
     Doc = couch_doc:from_json_obj(EJson),
     NewEJson = couch_doc:to_json_obj(Doc, []),
     ?_assertEqual(NewEJson, Expected).
+
+% A stub update of a document this copy lacks is a conflict, which the quorum
+% outvotes, not missing_stub, which fails the whole request.
+should_conflict_on_stub_update_of_absent_doc(DbName) ->
+    Db = open_db(DbName),
+    Doc = stub_doc(<<"1-967a00dff5e02add41819138abb3284d">>),
+    ?_assertThrow(conflict, couch_db:update_doc(Db, Doc, [])).
+
+should_refuse_stub_on_new_doc(DbName) ->
+    Db = open_db(DbName),
+    ?_assertThrow({missing_stub, _}, couch_db:update_doc(Db, stub_doc(undefined), [])).
+
+stub_doc(Rev) ->
+    Rev1 =
+        case Rev of
+            undefined -> [];
+            _ -> [{<<"_rev">>, Rev}]
+        end,
+    Atts = {<<"_attachments">>, {[{<<"a.txt">>, {[{<<"stub">>, true}]}}]}},
+    couch_doc:from_json_obj({[{<<"_id">>, <<"att">>}, Atts | Rev1]}).
 
 open_db(DbName) ->
     {ok, Db} = couch_db:open_int(DbName, [?ADMIN_CTX]),
