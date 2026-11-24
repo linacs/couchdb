@@ -12,7 +12,7 @@
 
 -module(fabric_doc_open).
 
--export([go/3, go_rev/3, go_atts/3]).
+-export([go/3, go_rev/3, go_atts/3, go_raw/3]).
 
 -include_lib("mem3/include/mem3.hrl").
 -include_lib("couch/include/couch_db.hrl").
@@ -136,6 +136,19 @@ go_atts(DbName, Id, Options) ->
     case digest_read(DbName, Id, Options) andalso lists:all(fun atts_option/1, Options) of
         true ->
             BodyJob = {get_doc_atts, [Id, Options]},
+            digest_quorum(DbName, Id, Options, BodyJob, fun(_Reply, _Votes) ->
+                repair_by_reading(DbName, Id, Options)
+            end);
+        false ->
+            go(DbName, Id, Options)
+    end.
+
+% As go_atts/3, the nearest copy sending the body as it is stored on disk. A
+% fallback reads the doc as go/3 does, its body decoded.
+go_raw(DbName, Id, Options) ->
+    case digest_read(DbName, Id, Options) andalso lists:all(fun atts_option/1, Options) of
+        true ->
+            BodyJob = {get_doc_raw, [Id, Options]},
             digest_quorum(DbName, Id, Options, BodyJob, fun(_Reply, _Votes) ->
                 repair_by_reading(DbName, Id, Options)
             end);
