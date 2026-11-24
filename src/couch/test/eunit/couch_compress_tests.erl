@@ -33,10 +33,11 @@
     <<1, 49, 60, 131, 104, 1, 108, 0, 0, 0, 5, 104, 2, 100, 0, 1, 97, 97, 1, 5, 8, 8, 98, 97, 2, 5,
         8, 8, 99, 97, 3, 5, 8, 44, 100, 97, 4, 104, 2, 100, 0, 1, 101, 97, 5, 106>>
 ).
--define(CORRUPT, <<2, 12, 85, 06>>).
+-define(CORRUPT, <<0, 12, 85, 06>>).
 
 -define(DEFLATE_COMPRESSION, {deflate, 9}).
 -define(DEFLATE_COMPRESSION_ZERO, {deflate, 0}).
+-define(ZSTD_COMPRESSION, {zstd, 1}).
 
 couch_compress_test_() ->
     {
@@ -126,3 +127,33 @@ t_uncompressed_size() ->
     ),
 
     ?assertError(invalid_compression, couch_compress:uncompressed_size(?CORRUPT)).
+
+% The zstd module comes with OTP 28.
+couch_compress_zstd_test_() ->
+    case code:ensure_loaded(zstd) of
+        {module, zstd} ->
+            [fun t_zstd_round_trip/0, fun t_zstd_recompress/0];
+        {error, _} ->
+            []
+    end.
+
+t_zstd_round_trip() ->
+    Zstd = couch_compress:compress(?TERM, ?ZSTD_COMPRESSION),
+    ?assertMatch(<<2, _/binary>>, Zstd),
+    ?assertEqual(?TERM, couch_compress:decompress(Zstd)),
+    ?assertEqual(Zstd, couch_compress:compress_bin(?NONE, ?ZSTD_COMPRESSION)),
+    ?assertEqual(49, couch_compress:uncompressed_size(Zstd)),
+    ?assert(couch_compress:is_compressed(Zstd, {zstd, 3})),
+    ?assertNot(couch_compress:is_compressed(Zstd, snappy)),
+    ?assertNot(couch_compress:is_compressed(Zstd, none)),
+    ?assertNot(couch_compress:is_compressed(?SNAPPY, ?ZSTD_COMPRESSION)).
+
+t_zstd_recompress() ->
+    Zstd = couch_compress:compress(?NONE, ?ZSTD_COMPRESSION),
+    ?assertEqual(Zstd, couch_compress:compress(Zstd, {zstd, 3})),
+    Snappy = couch_compress:compress(Zstd, snappy),
+    ?assert(couch_compress:is_compressed(Snappy, snappy)),
+    ?assertEqual(Zstd, couch_compress:compress(Snappy, ?ZSTD_COMPRESSION)),
+    Deflate = couch_compress:compress(Zstd, ?DEFLATE_COMPRESSION),
+    ?assert(couch_compress:is_compressed(Deflate, ?DEFLATE_COMPRESSION)),
+    ?assertEqual(?NONE, couch_compress:compress(Zstd, none)).
