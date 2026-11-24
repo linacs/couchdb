@@ -28,7 +28,7 @@
 go(_, [], _) ->
     {ok, []};
 go(DbName, AllDocs0, Opts) ->
-    AllDocs1 = before_doc_update(DbName, AllDocs0, Opts),
+    AllDocs1 = stored_bodies(DbName, before_doc_update(DbName, AllDocs0, Opts)),
     AllDocs = tag_docs(AllDocs1),
     validate_atomic_update(DbName, AllDocs, lists:member(all_or_nothing, Opts)),
     Options = lists:delete(all_or_nothing, Opts),
@@ -171,6 +171,43 @@ before_doc_update(DbName, Docs, Opts) ->
         _ ->
             Docs
     end.
+
+% A body leaves the coordinator compressed as it will be stored. A copy decodes
+% it for plugins and validation, and writes the binary it received.
+stored_bodies(DbName, Docs) ->
+    Enabled =
+        config:get_boolean("fabric", "stored_body_writes", false) andalso
+            not fabric_util:is_replicator_db(DbName) andalso
+            not fabric_util:is_users_db(DbName),
+    case Enabled of
+        true ->
+            Method = couch_compress:get_compression_method(),
+            Precompute = config:get_boolean("fabric", "stored_body_precompute", false),
+            [stored_body(Doc, Method, Precompute) || Doc <- Docs];
+        false ->
+            Docs
+    end.
+
+stored_body(#doc{id = <<?LOCAL_DOC_PREFIX, _/binary>>} = Doc, _Method, _Precompute) ->
+    Doc;
+stored_body(#doc{id = <<?DESIGN_DOC_PREFIX, _/binary>>} = Doc, _Method, _Precompute) ->
+    Doc;
+stored_body(#doc{body = {_} = Body} = Doc, Method, false) ->
+    Doc#doc{body = couch_compress:compress(Body, Method)};
+stored_body(#doc{body = {_} = Body, meta = Meta} = Doc, Method, true) ->
+    Bin = ?term_to_bin(Body),
+    Info0 = #{ejson_size => couch_ejson_size:encoded_size(Body)},
+    Info =
+        case couch_db:stored_revid(Doc, Bin) of
+            undefined -> Info0;
+            KeyRevId -> Info0#{revid => KeyRevId}
+        end,
+    Doc#doc{
+        body = couch_compress:compress_bin(Bin, Method),
+        meta = [{stored_body_info, Info} | Meta]
+    };
+stored_body(Doc, _Method, _Precompute) ->
+    Doc.
 
 tag_docs([]) ->
     [];
@@ -385,6 +422,61 @@ doc_update_test_() ->
             fun handle_bad_request/0
         ]
     }.
+
+stored_bodies_test_() ->
+    {
+        foreach,
+        fun() ->
+            meck:new(config),
+            meck:expect(config, get, fun("couchdb", "file_compression") -> "snappy" end),
+            meck:expect(config, get, fun(_Section, _Key, Default) -> Default end),
+            meck:expect(config, is_enabled, fun(_) -> false end),
+            meck:expect(config, get_boolean, fun("fabric", Key, _Default) ->
+                lists:member(Key, get(stored_body_options))
+            end)
+        end,
+        fun(_) -> meck:unload() end,
+        [
+            fun stored_bodies_off/0,
+            fun stored_bodies_compressed/0,
+            fun stored_bodies_system_dbs/0,
+            fun stored_bodies_precomputed/0
+        ]
+    }.
+
+-define(STORED_BODY, {[{<<"a">>, 1}, {<<"b">>, [1.5, null, <<"é"/utf8>>]}]}).
+
+stored_bodies_off() ->
+    put(stored_body_options, []),
+    Doc = #doc{id = <<"a">>, body = ?STORED_BODY},
+    ?assertEqual([Doc], stored_bodies(<<"db">>, [Doc])).
+
+stored_bodies_compressed() ->
+    put(stored_body_options, ["stored_body_writes"]),
+    Docs = [
+        #doc{id = <<"a">>, body = ?STORED_BODY},
+        #doc{id = <<"_local/a">>, body = ?STORED_BODY},
+        #doc{id = <<"_design/a">>, body = ?STORED_BODY}
+    ],
+    [Plain, Local, Design] = stored_bodies(<<"db">>, Docs),
+    ?assertEqual(couch_compress:compress(?STORED_BODY, snappy), Plain#doc.body),
+    ?assertEqual([], Plain#doc.meta),
+    ?assertEqual(tl(Docs), [Local, Design]).
+
+stored_bodies_system_dbs() ->
+    put(stored_body_options, ["stored_body_writes", "stored_body_precompute"]),
+    Doc = #doc{id = <<"a">>, body = ?STORED_BODY},
+    ?assertEqual([Doc], stored_bodies(<<"_users">>, [Doc])),
+    ?assertEqual([Doc], stored_bodies(<<"a/_replicator">>, [Doc])).
+
+stored_bodies_precomputed() ->
+    put(stored_body_options, ["stored_body_writes", "stored_body_precompute"]),
+    Doc0 = #doc{id = <<"a">>, revs = {2, [<<"r2">>, <<"r1">>]}, body = ?STORED_BODY},
+    [#doc{body = Stored, meta = Meta}] = stored_bodies(<<"db">>, [Doc0]),
+    ?assertEqual(couch_compress:compress(?STORED_BODY, snappy), Stored),
+    [{stored_body_info, #{revid := {_Key, RevId}, ejson_size := Size}}] = Meta,
+    ?assertEqual(couch_db:new_revid(Doc0), RevId),
+    ?assertEqual(couch_ejson_size:encoded_size(?STORED_BODY), Size).
 
 % eunits
 doc_update1() ->
