@@ -43,7 +43,10 @@ couch_db_doc_test_() ->
                     ?TDEF_FE(t_truncate_number_of_revisions),
                     ?TDEF_FE(t_raise_bad_request_on_invalid_rev),
                     ?TDEF_FE(t_allow_access_in_doc_keys),
-                    ?TDEF_FE(t_make_docs_in_batch)
+                    ?TDEF_FE(t_make_docs_in_batch),
+                    ?TDEF_FE(t_conflict_on_stub_update_of_absent_doc),
+                    ?TDEF_FE(t_absent_doc_spares_its_batch),
+                    ?TDEF_FE(t_refuse_stub_on_new_doc)
                 ]
             }
         }
@@ -104,6 +107,33 @@ t_make_docs_in_batch(DbName) ->
     [#doc{deleted = true}] = couch_db:make_docs(Db, doc_specs(Db, [~"deleted"])),
     [#doc{atts = [Att]}] = couch_db:make_docs(Db, doc_specs(Db, [~"att"])),
     ?assertEqual(~"a.txt", couch_att:fetch(name, Att)).
+
+% A stub update of a document this copy lacks is a conflict, as without stubs.
+% A missing_stub would refuse the whole batch this copy received.
+t_conflict_on_stub_update_of_absent_doc(DbName) ->
+    Db = open_db(DbName),
+    Doc = stub_doc(~"1-967a00dff5e02add41819138abb3284d"),
+    ?assertThrow(conflict, couch_db:update_doc(Db, Doc, [])).
+
+t_absent_doc_spares_its_batch(DbName) ->
+    Db = open_db(DbName),
+    Absent = stub_doc(~"1-967a00dff5e02add41819138abb3284d"),
+    Body = {[{~"value", ~"saved"}]},
+    Other = #doc{id = ~"other", body = Body},
+    {ok, [conflict, {ok, {1, Rev}}]} = couch_db:update_docs(Db, [Absent, Other]),
+    {ok, Reopened} = couch_db:reopen(Db),
+    ?assertMatch(
+        {ok, #doc{revs = {1, [Rev]}, body = Body}}, couch_db:open_doc(Reopened, ~"other", [])
+    ),
+    ?assertEqual({not_found, missing}, couch_db:open_doc(Reopened, Absent#doc.id, [])).
+
+t_refuse_stub_on_new_doc(DbName) ->
+    Db = open_db(DbName),
+    ?assertThrow({missing_stub, _}, couch_db:update_doc(Db, stub_doc(undefined), [])).
+
+stub_doc(Rev) ->
+    Atts = {~"_attachments", {[{~"a.txt", {[{~"stub", true}]}}]}},
+    couch_doc:from_json_obj({[{~"_id", ~"att"}, Atts] ++ [{~"_rev", Rev} || Rev =/= undefined]}).
 
 open_db(DbName) ->
     {ok, Db} = couch_db:open_int(DbName, [?ADMIN_CTX]),
