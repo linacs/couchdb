@@ -45,6 +45,7 @@
     get_doc_info/3,
     get_doc_rev/3,
     get_doc_atts/3,
+    get_doc_raw/3,
     get_full_doc_info/3,
     get_missing_revs/2, get_missing_revs/3,
     update_doc/3,
@@ -349,6 +350,17 @@ get_doc_rev(DbName, Id, Options) ->
     | {error, any() | any()}.
 get_doc_atts(DbName, Id, Options) ->
     fabric_doc_open:go_atts(dbname(DbName), docid(Id), opts(Options)).
+
+%% @doc Retrieves the doc open_doc/3 would return, its body as it is stored on
+%% disk when [fabric] digest_reads is on, decoded otherwise or on a fallback.
+-spec get_doc_raw(dbname(), docid(), [option()]) ->
+    {ok, #doc{}}
+    | {not_found, missing | deleted}
+    | {timeout, any()}
+    | {error, any()}
+    | {error, any() | any()}.
+get_doc_raw(DbName, Id, Options) ->
+    fabric_doc_open:go_raw(dbname(DbName), docid(Id), opts(Options)).
 
 %% @doc Retrieves a full information on a document with a given id
 -spec get_full_doc_info(dbname(), docid(), [options()]) ->

@@ -17,6 +17,8 @@
 -include_lib("couch/include/couch_db.hrl").
 -include_lib("couch_mrview/include/couch_mrview.hrl").
 
+-define(RAW_BODY_TYPE, "application/x-couch-term").
+
 -export([
     handle_request/1,
     handle_compact_req/2,
@@ -997,8 +999,13 @@ db_doc_req(#httpd{method = 'GET', mochi_req = MochiReq} = Req, Db, DocId) ->
                     true -> nil;
                     false -> Rev0
                 end,
-            Doc = couch_doc_open(Db, DocId, Rev, Options2),
-            send_doc(Req, Doc, Options2);
+            case Rev =:= nil andalso accepts_raw_body(Req, Options2) of
+                true ->
+                    send_raw_doc(Req, Db, DocId, Options2);
+                false ->
+                    Doc = couch_doc_open(Db, DocId, Rev, Options2),
+                    send_doc(Req, Doc, Options2)
+            end;
         _ ->
             case fabric:open_revs(Db, DocId, Revs, Options2) of
                 {ok, []} when Revs == all ->
@@ -1270,6 +1277,86 @@ send_doc(Req, Doc, Options) ->
         _ ->
             send_doc_efficiently(Req, Doc, [], Options)
     end.
+
+% A client opts in to the body as it is stored by naming its media type in
+% Accept: */* never does.
+accepts_raw_body(#httpd{mochi_req = MochiReq}, Options) ->
+    lists:all(fun raw_body_option/1, Options) andalso
+        case MochiReq:get_header_value("Accept") of
+            undefined ->
+                false;
+            Accept ->
+                case mochiweb_util:parse_qvalues(Accept) of
+                    invalid_qvalue_string -> false;
+                    QValues -> lists:any(fun is_raw_body_type/1, QValues)
+                end
+        end.
+
+raw_body_option({Key, _}) ->
+    lists:member(Key, [user_ctx, r]);
+raw_body_option(_Option) ->
+    false.
+
+is_raw_body_type({Type, Q}) ->
+    Q > 0.0 andalso hd(string:tokens(Type, ";")) =:= ?RAW_BODY_TYPE.
+
+% A body the copy sent decoded goes as JSON. The multipart boundary changes with
+% every answer, so the revision is only a weak validator.
+send_raw_doc(Req, Db, DocId, Options0) ->
+    Options = [{user_ctx, couch_db:get_user_ctx(Db)} | Options0],
+    case fabric:get_doc_raw(Db, DocId, Options) of
+        {ok, #doc{body = Body} = Doc} ->
+            chttpd_stats:incr_reads(),
+            case stored_term(Body) of
+                {Compression, Term} ->
+                    Etag = couch_httpd:doc_etag(Doc),
+                    Headers = [
+                        {"Cache-Control", "must-revalidate"},
+                        {"ETag", <<"W/", Etag/binary>>},
+                        {"Vary", "Accept"}
+                    ],
+                    case chttpd:etag_match(Req, Etag) of
+                        true ->
+                            chttpd:send_response(Req, 304, Headers, <<>>);
+                        false ->
+                            send_raw_multipart(
+                                Req, Doc#doc{body = {[]}}, Compression, Term, Headers
+                            )
+                    end;
+                undefined ->
+                    send_doc(Req, Doc, Options0)
+            end;
+        Error ->
+            throw(Error)
+    end.
+
+stored_term(<<1, Snappy/binary>>) ->
+    {"snappy", Snappy};
+stored_term(<<2, Zstd/binary>>) ->
+    {"zstd", Zstd};
+stored_term(<<131, 80, _/binary>>) ->
+    undefined;
+stored_term(<<131, _/binary>> = Term) ->
+    {"none", Term};
+stored_term(_Body) ->
+    undefined.
+
+send_raw_multipart(Req, Doc, Compression, Term, Headers) ->
+    Boundary = couch_uuids:random(),
+    Parts = [
+        <<"--", Boundary/binary, "\r\nContent-Type: application/json\r\n\r\n">>,
+        ?JSON_ENCODE(couch_doc:to_json_obj(Doc, [])),
+        <<"\r\n--", Boundary/binary, "\r\nContent-Type: ", ?RAW_BODY_TYPE, "; compression=">>,
+        Compression,
+        <<"\r\n\r\n">>,
+        Term,
+        <<"\r\n--", Boundary/binary, "--">>
+    ],
+    ContentType = "multipart/related; boundary=\"" ++ ?b2l(Boundary) ++ "\"",
+    {ok, Resp} = start_response_length(
+        Req, 200, [{"Content-Type", ContentType} | Headers], iolist_size(Parts)
+    ),
+    send(Resp, Parts).
 
 send_doc_efficiently(Req, #doc{atts = []} = Doc, Headers, Options) ->
     send_json(Req, 200, Headers, couch_doc:to_json_obj(Doc, Options));

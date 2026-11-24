@@ -81,6 +81,7 @@
     get_doc_info/2,
     get_doc_rev/2,
     get_doc_atts/2,
+    get_doc_raw/2,
     get_full_doc_info/2,
     get_full_doc_infos/2,
     get_missing_revs/2,
@@ -135,7 +136,8 @@
     validate_dbname/1,
 
     make_doc/5,
-    new_revid/1
+    new_revid/1,
+    stored_revid/2
 ]).
 
 -export([
@@ -427,6 +429,27 @@ get_doc_atts(Db, Id) ->
         {error, needs_body} = NeedsBody ->
             NeedsBody
     end.
+
+% The winning revision open_doc/3 would return, its body as it is stored on
+% disk: a compressed term, never decoded.
+get_doc_raw(Db, Id) ->
+    case winning_leaf(Db, Id) of
+        {ok, {RevPath, Deleted, Bp}} ->
+            increment_stat(Db, [couchdb, database_reads]),
+            Doc = #doc{id = Id, revs = RevPath, body = [], atts = [], deleted = Deleted},
+            {ok, read_raw_body(Db, Doc, Bp)};
+        {not_found, missing} = NotFound ->
+            increment_stat(Db, [couchdb, database_reads]),
+            NotFound;
+        {error, needs_body} = NeedsBody ->
+            NeedsBody
+    end.
+
+read_raw_body(_Db, Doc, nil) ->
+    Doc;
+read_raw_body(Db, Doc, Bp) ->
+    #doc{body = Body, atts = DiskAtts} = couch_db_engine:read_doc_body(Db, #doc{body = Bp}),
+    Doc#doc{body = Body, atts = from_disk_atts(Db, DiskAtts)}.
 
 % When an after_doc_read hook may hide the document or rewrite its revision,
 % the body must be read to answer.
@@ -1318,7 +1341,39 @@ prep_and_validate_replicated_updates(
             )
     end.
 
-new_revid(#doc{body = Body, revs = {OldStart, OldRevs}, atts = Atts, deleted = Deleted}) ->
+new_revid(#doc{body = Body} = Doc) ->
+    case revid_key(Doc) of
+        undefined ->
+            % We must have old style non-md5 attachments
+            integer_to_binary(couch_util:rand32());
+        {Deleted, OldStart, OldRev, Atts2} ->
+            couch_hash:md5_hash(
+                term_to_binary([Deleted, OldStart, OldRev, Body, Atts2], [{minor_version, 1}])
+            )
+    end.
+
+% new_revid/1 from a body already encoded by ?term_to_bin/1: a list encodes as
+% its elements' encodings in a row, so the body's bytes are hashed in place.
+stored_revid(Doc, <<131, BodyBytes/binary>>) ->
+    case revid_key(Doc) of
+        undefined ->
+            undefined;
+        {Deleted, OldStart, OldRev, Atts2} = Key ->
+            % 108: LIST_EXT, 106: NIL_EXT
+            <<131, 108, 3:32, Head/binary>> = ?term_to_bin([Deleted, OldStart, OldRev]),
+            HeadSize = byte_size(Head) - 1,
+            <<HeadBytes:HeadSize/binary, 106>> = Head,
+            <<131, AttsBytes/binary>> = ?term_to_bin(Atts2),
+            Parts = [<<131, 108, 5:32>>, HeadBytes, BodyBytes, AttsBytes, <<106>>],
+            Context = lists:foldl(
+                fun(Part, Acc) -> couch_hash:md5_hash_update(Acc, Part) end,
+                couch_hash:md5_hash_init(),
+                Parts
+            ),
+            {Key, couch_hash:md5_hash_final(Context)}
+    end.
+
+revid_key(#doc{revs = {OldStart, OldRevs}, atts = Atts, deleted = Deleted}) ->
     DigestedAtts = lists:foldl(
         fun(Att, Acc) ->
             [N, T, M] = couch_att:fetch([name, type, md5], Att),
@@ -1330,19 +1385,16 @@ new_revid(#doc{body = Body, revs = {OldStart, OldRevs}, atts = Atts, deleted = D
         [],
         Atts
     ),
-    case DigestedAtts of
-        Atts2 when length(Atts) =/= length(Atts2) ->
-            % We must have old style non-md5 attachments
-            integer_to_binary(couch_util:rand32());
-        Atts2 ->
+    case length(DigestedAtts) =:= length(Atts) of
+        true ->
             OldRev =
                 case OldRevs of
                     [] -> 0;
                     [OldRev0 | _] -> OldRev0
                 end,
-            couch_hash:md5_hash(
-                term_to_binary([Deleted, OldStart, OldRev, Body, Atts2], [{minor_version, 1}])
-            )
+            {Deleted, OldStart, OldRev, DigestedAtts};
+        false ->
+            undefined
     end.
 
 new_revs([], OutBuckets, IdRevsAcc) ->
@@ -1350,7 +1402,7 @@ new_revs([], OutBuckets, IdRevsAcc) ->
 new_revs([Bucket | RestBuckets], OutBuckets, IdRevsAcc) ->
     {NewBucket, IdRevsAcc3} = lists:mapfoldl(
         fun(#doc{revs = {Start, RevIds}} = Doc, IdRevsAcc2) ->
-            NewRevId = new_revid(Doc),
+            NewRevId = stored_body_revid(Doc),
             {Doc#doc{revs = {Start + 1, [NewRevId | RevIds]}}, [
                 {doc_tag(Doc), {ok, {Start + 1, NewRevId}}} | IdRevsAcc2
             ]}
@@ -1579,7 +1631,7 @@ write_and_commit(
 prepare_doc_summaries(Db, BucketList) ->
     [
         lists:map(
-            fun(#doc{body = Body, atts = Atts} = Doc0) ->
+            fun(#doc{atts = Atts} = Doc0) ->
                 DiskAtts = [couch_att:to_disk_term(Att) || Att <- Atts],
                 {ok, SizeInfo} = couch_att:size_info(Atts),
                 AttsStream =
@@ -1596,15 +1648,59 @@ prepare_doc_summaries(Db, BucketList) ->
                         [
                             {size_info, SizeInfo},
                             {atts_stream, AttsStream},
-                            {ejson_size, couch_ejson_size:encoded_size(Body)}
+                            {ejson_size, ejson_size(Doc0)}
                         ] ++ Doc0#doc.meta
                 },
-                couch_db_engine:serialize_doc(Db, Doc1)
+                couch_db_engine:serialize_doc(Db, stored_body(Doc1))
             end,
             Bucket
         )
      || Bucket <- BucketList
     ].
+
+% A precompressed body, and the revision and size sent with it, are written as
+% received only while no plugin changed the decoded body.
+keep_stored_body(#doc{body = Stored}, #doc{body = Body}, #doc{meta = Meta0} = Doc) when
+    is_binary(Stored)
+->
+    {Info, Meta} =
+        case lists:keytake(stored_body_info, 1, Meta0) of
+            {value, {stored_body_info, Info0}, Meta1} -> {Info0, Meta1};
+            false -> {#{}, Meta0}
+        end,
+    Doc#doc{meta = [{stored_body, Body, Stored, Info} | Meta]};
+keep_stored_body(_Doc, _DocWithBody, Doc) ->
+    Doc.
+
+stored_body(#doc{body = Body, meta = Meta} = Doc) ->
+    case lists:keytake(stored_body, 1, Meta) of
+        {value, {stored_body, Body, Stored, _Info}, Meta1} -> Doc#doc{body = Stored, meta = Meta1};
+        {value, _Changed, Meta1} -> Doc#doc{meta = Meta1};
+        false -> Doc
+    end.
+
+stored_body_info(#doc{body = Body, meta = Meta}) ->
+    case lists:keyfind(stored_body, 1, Meta) of
+        {stored_body, Body, _Stored, Info} -> Info;
+        _ -> #{}
+    end.
+
+stored_body_revid(Doc) ->
+    case stored_body_info(Doc) of
+        #{revid := {Key, RevId}} ->
+            case revid_key(Doc) of
+                Key -> RevId;
+                _ -> new_revid(Doc)
+            end;
+        #{} ->
+            new_revid(Doc)
+    end.
+
+ejson_size(#doc{body = Body} = Doc) ->
+    case stored_body_info(Doc) of
+        #{ejson_size := Size} -> Size;
+        #{} -> couch_ejson_size:encoded_size(Body)
+    end.
 
 before_docs_update(#db{validate_doc_funs = VDFuns} = Db, Docs, PVFun, UpdateType) ->
     increment_stat(Db, [couchdb, database_writes]),
@@ -1623,7 +1719,8 @@ before_docs_update(#db{validate_doc_funs = VDFuns} = Db, Docs, PVFun, UpdateType
             lists:map(
                 fun(Doc) ->
                     DocWithBody = couch_doc:with_ejson_body(Doc),
-                    couch_db_plugin:before_doc_update(Db, DocWithBody, UpdateType)
+                    Doc1 = couch_db_plugin:before_doc_update(Db, DocWithBody, UpdateType),
+                    keep_stored_body(Doc, DocWithBody, Doc1)
                 end,
                 Bucket
             )
