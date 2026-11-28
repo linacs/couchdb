@@ -41,6 +41,7 @@ get_doc_rev_test_() ->
                 ?TDEF_FE(t_missing),
                 ?TDEF_FE(t_conflicts_pick_open_doc_winner),
                 ?TDEF_FE(t_never_reads_the_body),
+                ?TDEF_FE(t_announces_body_size),
                 ?TDEF_FE(t_local_doc_needs_body),
                 ?TDEF_FE(t_epi_after_doc_read_needs_body)
             ]
@@ -93,7 +94,7 @@ t_matches_open_doc(DbName) ->
     add_revisions(DbName, 3),
     {ok, #doc{revs = Revs}} = open_doc(DbName, []),
     ?assertMatch({3, [_, _, _]}, Revs),
-    ?assertEqual({ok, {Revs, false}}, get_doc_rev(DbName)).
+    ?assertMatch({ok, {Revs, false, _}}, get_doc_rev(DbName)).
 
 % Lowering the limit stems what open_doc returns before the tree itself is
 % stemmed, at the next write or compaction.
@@ -102,7 +103,7 @@ t_stems_like_open_doc(DbName) ->
     ok = with_db(DbName, fun(Db) -> couch_db:set_revs_limit(Db, 4) end),
     {ok, #doc{revs = {10, RevIds} = Revs}} = open_doc(DbName, []),
     ?assertEqual(4, length(RevIds)),
-    ?assertEqual({ok, {Revs, false}}, get_doc_rev(DbName)).
+    ?assertMatch({ok, {Revs, false, _}}, get_doc_rev(DbName)).
 
 % make_doc/5 stems only the revisions of a body it reads
 t_no_body_pointer_keeps_full_path(DbName) ->
@@ -114,14 +115,14 @@ t_no_body_pointer_keeps_full_path(DbName) ->
     end),
     {ok, #doc{revs = {10, RevIds} = Revs}} = open_doc(DbName, []),
     ?assertEqual(10, length(RevIds)),
-    ?assertEqual({ok, {Revs, false}}, get_doc_rev(DbName)).
+    ?assertMatch({ok, {Revs, false, _}}, get_doc_rev(DbName)).
 
 t_deleted(DbName) ->
     add_revisions(DbName, 2),
     {ok, #doc{revs = {Pos, [Rev | _]}}} = open_doc(DbName, []),
     update(DbName, #doc{id = ?DOC_ID, revs = {Pos, [Rev]}, deleted = true}),
     {ok, #doc{revs = Revs, deleted = true}} = open_doc(DbName, [deleted]),
-    ?assertEqual({ok, {Revs, true}}, get_doc_rev(DbName)).
+    ?assertMatch({ok, {Revs, true, _}}, get_doc_rev(DbName)).
 
 t_missing(DbName) ->
     ?assertEqual({not_found, missing}, get_doc_rev(DbName)).
@@ -143,15 +144,25 @@ t_conflicts_pick_open_doc_winner(DbName) ->
     end),
     {ok, #doc{revs = Revs}} = open_doc(DbName, []),
     ?assertEqual({1, [B1]}, Revs),
-    ?assertEqual({ok, {Revs, false}}, get_doc_rev(DbName)).
+    ?assertMatch({ok, {Revs, false, _}}, get_doc_rev(DbName)).
 
 t_never_reads_the_body(DbName) ->
     add_revisions(DbName, 2),
     meck:new(couch_db_engine, [passthrough]),
-    ?assertMatch({ok, {{2, _}, false}}, get_doc_rev(DbName)),
+    ?assertMatch({ok, {{2, _}, false, _}}, get_doc_rev(DbName)),
     ?assertNot(meck:called(couch_db_engine, read_doc_body, '_')),
     {ok, _} = open_doc(DbName, []),
     ?assert(meck:called(couch_db_engine, read_doc_body, '_')).
+
+% The JSON size of the winning revision's body, which the write measured
+t_announces_body_size(DbName) ->
+    add_revisions(DbName, 1),
+    {ok, #doc{revs = {Pos, [Rev | _]}}} = open_doc(DbName, []),
+    Body = {[{<<"big">>, binary:copy(<<"x">>, 10000)}]},
+    update(DbName, #doc{id = ?DOC_ID, revs = {Pos, [Rev]}, body = Body}),
+    {ok, {_, false, Size}} = get_doc_rev(DbName),
+    ?assertEqual(couch_ejson_size:encoded_size(Body), Size),
+    ?assert(Size > 10000).
 
 t_local_doc_needs_body(DbName) ->
     Id = <<"_local/doc">>,

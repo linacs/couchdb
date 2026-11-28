@@ -407,10 +407,10 @@ get_doc_info(Db, Id) ->
     end.
 
 % The revision path and deleted flag open_doc/3 would return for the winning
-% revision, read from the id tree only.
+% revision, and the JSON size of its body, read from the id tree only.
 get_doc_rev(Db, Id) ->
     case winning_leaf(Db, Id) of
-        {ok, {RevPath, Deleted, _Bp}} -> {ok, {RevPath, Deleted}};
+        {ok, {RevPath, Deleted, _Bp, Size}} -> {ok, {RevPath, Deleted, Size}};
         Else -> Else
     end.
 
@@ -418,7 +418,7 @@ get_doc_rev(Db, Id) ->
 % its body, which is left compressed on disk.
 get_doc_atts(Db, Id) ->
     case winning_leaf(Db, Id) of
-        {ok, {RevPath, Deleted, Bp}} ->
+        {ok, {RevPath, Deleted, Bp, _Size}} ->
             increment_stat(Db, [couchdb, database_reads]),
             {ok, #doc{
                 id = Id, revs = RevPath, body = [], atts = read_atts(Db, Bp), deleted = Deleted
@@ -434,7 +434,7 @@ get_doc_atts(Db, Id) ->
 % disk: a compressed term, never decoded.
 get_doc_raw(Db, Id) ->
     case winning_leaf(Db, Id) of
-        {ok, {RevPath, Deleted, Bp}} ->
+        {ok, {RevPath, Deleted, Bp, _Size}} ->
             increment_stat(Db, [couchdb, database_reads]),
             Doc = #doc{id = Id, revs = RevPath, body = [], atts = [], deleted = Deleted},
             {ok, read_raw_body(Db, Doc, Bp)};
@@ -464,12 +464,17 @@ winning_leaf(Db, Id) ->
                 #full_doc_info{rev_tree = RevTree} = FullDocInfo ->
                     #doc_info{revs = [#rev_info{rev = Rev, deleted = Deleted, body_sp = Bp} | _]} =
                         couch_doc:to_doc_info(FullDocInfo),
-                    {[{_, RevPath}], []} = couch_key_tree:get(RevTree, [Rev]),
-                    {ok, {stem_rev_path(Db, Bp, RevPath), Deleted, Bp}};
+                    {[{Leaf, RevPath}], []} = couch_key_tree:get(RevTree, [Rev]),
+                    {ok, {stem_rev_path(Db, Bp, RevPath), Deleted, Bp, body_size(Leaf)}};
                 not_found ->
                     {not_found, missing}
             end
     end.
+
+body_size(#leaf{sizes = #size_info{external = Size}}) when is_integer(Size) ->
+    Size;
+body_size(_Leaf) ->
+    0.
 
 % Matches the stemming make_doc/5 applies to the revisions of the doc it reads
 stem_rev_path(_Db, nil, RevPath) ->

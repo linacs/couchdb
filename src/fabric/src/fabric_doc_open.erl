@@ -40,7 +40,9 @@
     q_reply,
     body_worker,
     hedge_worker,
-    hedge_due = false
+    hedge_from = infinity,
+    hedge_ms_per_mb = 0,
+    body_size = 0
 }).
 
 go(DbName, Id, Options) ->
@@ -216,7 +218,7 @@ rev_path_allowed(DbName, _Id) ->
 
 revs_quorum(DbName, Id, Options, BodyJob, Deadline) ->
     Shards = mem3:shards(DbName, Id),
-    {BodyWorker, Workers, HedgeAt} =
+    {BodyWorker, Workers, HedgeFrom} =
         case BodyJob of
             none ->
                 {undefined, fabric_util:submit_jobs(Shards, get_doc_rev, [Id, Options]), infinity};
@@ -234,16 +236,19 @@ revs_quorum(DbName, Id, Options, BodyJob, Deadline) ->
         order = Workers,
         workers = Workers,
         r = min(mem3:n(DbName), fabric_util:r_from_opts(DbName, Options)),
-        body_worker = BodyWorker
+        body_worker = BodyWorker,
+        hedge_from = HedgeFrom,
+        hedge_ms_per_mb = config:get_integer("fabric", "digest_read_hedge_ms_per_mb", 20)
     },
     RexiMon = fabric_util:create_monitors(Workers),
     try
-        revs_recv(Acc0, Deadline, HedgeAt)
+        revs_recv(Acc0, Deadline)
     after
         rexi_monitor:stop(RexiMon)
     end.
 
-revs_recv(Acc, Deadline, HedgeAt) ->
+revs_recv(Acc, Deadline) ->
+    HedgeAt = hedge_at(Acc),
     Timeout = min(remaining(Deadline), remaining(HedgeAt)),
     case
         fabric_util:recv(Acc#revs_acc.workers, #shard.ref, fun handle_rev_message/3, Acc, Timeout)
@@ -253,7 +258,7 @@ revs_recv(Acc, Deadline, HedgeAt) ->
         {timeout, #revs_acc{workers = Workers} = Acc1} ->
             case HedgeAt =/= infinity andalso remaining(Deadline) > 0 of
                 true ->
-                    {_, Acc2} = progress(Acc1#revs_acc{hedge_due = true}),
+                    {_, Acc2} = progress(Acc1),
                     revs_next(Acc2, Deadline);
                 false ->
                     log_timeout(Acc1),
@@ -271,7 +276,7 @@ revs_next(#revs_acc{state = fallback}, _Deadline) ->
 revs_next(#revs_acc{state = hedge} = Acc, Deadline) ->
     revs_next(hedge(Acc), Deadline);
 revs_next(Acc, Deadline) ->
-    revs_recv(Acc, Deadline, infinity).
+    revs_recv(Acc, Deadline).
 
 handle_rev_message({rexi_DOWN, _, {_, Node}, _}, _Worker, Acc) ->
     Up = fun(#shard{node = N}) -> N /= Node end,
@@ -296,18 +301,25 @@ handle_worker_reply(Reply, Worker, Acc0) ->
     case rev_vote(Reply) of
         needs_body_or_error ->
             fall_back(Acc);
-        Vote ->
+        {Vote, Size} ->
             Replies = fabric_util:update_counter(Vote, 1, Acc#revs_acc.replies),
             Votes = [{Worker, Vote} | Acc#revs_acc.votes],
-            progress(add_body(Reply, Acc#revs_acc{replies = Replies, votes = Votes}))
+            BodySize = max(Size, Acc#revs_acc.body_size),
+            progress(
+                add_body(Reply, Acc#revs_acc{replies = Replies, votes = Votes, body_size = BodySize})
+            )
     end.
 
+% A copy announces the size of the body it would send; one running an earlier
+% release votes without it.
 rev_vote({ok, #doc{revs = Revs, deleted = Deleted}}) ->
-    {ok, {Revs, Deleted}};
+    {{ok, {Revs, Deleted}}, 0};
+rev_vote({ok, {{_Pos, _Revs} = RevPath, Deleted, Size}}) when is_integer(Size) ->
+    {{ok, {RevPath, Deleted}}, Size};
 rev_vote({ok, {{_Pos, _Revs}, _Deleted}} = Vote) ->
-    Vote;
+    {Vote, 0};
 rev_vote({not_found, missing} = Vote) ->
-    Vote;
+    {Vote, 0};
 rev_vote(_NeedsBodyOrError) ->
     needs_body_or_error.
 
@@ -344,14 +356,26 @@ progress(#revs_acc{state = r_met, body_worker = BodyWorker, q_reply = QuorumVote
             end
     end.
 
-wait_or_hedge(#revs_acc{hedge_worker = undefined, hedge_due = Due, workers = Workers} = Acc) when
-    Due; Workers =:= []
-->
-    {stop, Acc#revs_acc{state = hedge}};
+% Waiting for the body leaves the receive loop, which then runs no longer than
+% the hedge.
+wait_or_hedge(#revs_acc{hedge_worker = undefined, workers = Workers} = Acc) ->
+    case Workers =:= [] orelse remaining(hedge_at(Acc)) =:= 0 of
+        true -> {stop, Acc#revs_acc{state = hedge}};
+        false -> {stop, Acc}
+    end;
 wait_or_hedge(#revs_acc{workers = []} = Acc) ->
     fall_back(Acc);
 wait_or_hedge(Acc) ->
     {ok, Acc}.
+
+% The hedge is due digest_read_hedge_ms after the request, later by the time a
+% copy takes to read the largest body the votes announced.
+hedge_at(#revs_acc{state = r_met, hedge_worker = undefined, hedge_from = From} = Acc) when
+    From =/= infinity
+->
+    From + Acc#revs_acc.body_size * Acc#revs_acc.hedge_ms_per_mb div 1000000;
+hedge_at(_Acc) ->
+    infinity.
 
 hedge(#revs_acc{q_reply = QuorumVote, votes = Votes, body_job = {Handler, Args}} = Acc) ->
     case [W || W <- Acc#revs_acc.order, lists:member({W, QuorumVote}, Votes)] of
@@ -606,6 +630,7 @@ open_doc_test_() ->
                 ?TDEF_FE(t_rev_missing_and_found),
                 ?TDEF_FE(t_rev_needs_body_falls_back),
                 ?TDEF_FE(t_rev_exit_falls_back),
+                ?TDEF_FE(t_rev_vote_announces_size),
                 ?TDEF_FE(t_rev_down_workers),
                 ?TDEF_FE(t_rev_unreachable_quorum_falls_back),
                 ?TDEF_FE(t_rev_path_excludes_hooked_dbs),
@@ -621,6 +646,7 @@ open_doc_test_() ->
                 ?TDEF_FE(t_digest_slow_body_hedges),
                 ?TDEF_FE(t_digest_body_of_ancestor_hedges),
                 ?TDEF_FE(t_digest_hedge_skips_down_copies),
+                ?TDEF_FE(t_digest_hedge_waits_for_large_body),
                 ?TDEF_FE(t_digest_late_reply_ignored),
                 ?TDEF_FE(t_digest_read_options),
                 ?TDEF_FE(t_go_digest_quorum),
@@ -628,6 +654,7 @@ open_doc_test_() ->
                 ?TDEF_FE(t_go_digest_repairs_a_late_body),
                 ?TDEF_FE(t_go_digest_fallback),
                 ?TDEF_FE(t_go_digest_hedge_timer),
+                ?TDEF_FE(t_go_digest_hedge_timer_follows_size),
                 ?TDEF_FE(t_go_digest_timeout_logs_each_job),
                 ?TDEF_FE(t_go_atts_quorum),
                 ?TDEF_FE(t_go_atts_repairs_from_whole_docs),
@@ -1017,6 +1044,7 @@ t_get_doc_info(_) ->
 
 -define(REV_A, {ok, {{2, [<<"a2">>, <<"a1">>]}, false}}).
 -define(REV_B, {ok, {{1, [<<"a1">>]}, false}}).
+-define(REV_A_SIZED(Size), {ok, {{2, [<<"a2">>, <<"a1">>]}, false, Size}}).
 
 -define(DOC_A, {ok, #doc{id = <<"one">>, revs = {2, [<<"a2">>, <<"a1">>]}}}).
 -define(DOC_B, {ok, #doc{id = <<"one">>, revs = {1, [<<"a1">>]}}}).
@@ -1036,6 +1064,10 @@ digest_acc(R) ->
 
 mock_rev_cleanup() ->
     meck:expect(fabric_util, cleanup, fun(_) -> ok end).
+
+% The hedge falls due now
+due(Acc) ->
+    Acc#revs_acc{hedge_from = erlang:monotonic_time(millisecond)}.
 
 t_rev_quorum_met(_) ->
     mock_rev_cleanup(),
@@ -1121,6 +1153,19 @@ t_rev_exit_falls_back(_) ->
     {stop, Acc1} = handle_rev_message(Undef, W1, Acc0),
     ?assertEqual(fallback, Acc1#revs_acc.state).
 
+% A copy announces the size of the body it would send beside its vote: one of
+% an earlier release, which announces none, still agrees with it.
+t_rev_vote_announces_size(_) ->
+    mock_rev_cleanup(),
+    #revs_acc{workers = [W1, W2, W3]} = Acc0 = rev_acc(3),
+    {ok, Acc1} = handle_rev_message(?REV_A_SIZED(3000000), W1, Acc0),
+    {ok, Acc2} = handle_rev_message(?REV_A_SIZED(1000), W2, Acc1),
+    {stop, Acc3} = handle_rev_message(?REV_A, W3, Acc2),
+    ?assertEqual(done, Acc3#revs_acc.state),
+    ?assertEqual(?REV_A, Acc3#revs_acc.q_reply),
+    ?assertEqual([fabric_util:kv(?REV_A, 3)], Acc3#revs_acc.replies),
+    ?assertEqual(3000000, Acc3#revs_acc.body_size).
+
 t_rev_down_workers(_) ->
     mock_rev_cleanup(),
     Acc0 = rev_acc(2),
@@ -1151,9 +1196,11 @@ t_digest_body_from_quorum(_) ->
     ?assertEqual(done, Acc2#revs_acc.state),
     ?assertEqual(?DOC_A, quorum_body(Acc2)),
     ?assert(meck:called(fabric_util, cleanup, [[W3]])),
-    % A quorum reached first waits for the body, whose vote no longer changes it
+    % A quorum reached first waits for the body out of the receive loop, and its
+    % vote no longer changes it
     {ok, Acc3} = handle_rev_message(?REV_A, W2, Acc0),
-    {ok, Acc4} = handle_rev_message(?REV_A, W3, Acc3),
+    {stop, Acc4} = handle_rev_message(?REV_A, W3, Acc3),
+    ?assertEqual(r_met, Acc4#revs_acc.state),
     ?assertEqual([Body], Acc4#revs_acc.workers),
     {stop, Acc5} = handle_rev_message(?DOC_A, Body, Acc4),
     ?assertEqual(done, Acc5#revs_acc.state),
@@ -1168,12 +1215,12 @@ t_digest_late_dissent_falls_back(_) ->
     mock_rev_cleanup(),
     #revs_acc{workers = [Body, W2, W3]} = Acc0 = digest_acc(2),
     {ok, Acc1} = handle_rev_message(?REV_B, W2, Acc0),
-    {ok, Acc2} = handle_rev_message(?REV_B, W3, Acc1),
+    {stop, Acc2} = handle_rev_message(?REV_B, W3, Acc1),
     {stop, Acc3} = handle_rev_message(?DOC_A, Body, Acc2),
     ?assertEqual(fallback, Acc3#revs_acc.state),
     Branch = {ok, #doc{id = <<"one">>, revs = {2, [<<"b2">>, <<"a1">>]}}},
     {ok, Acc4} = handle_rev_message(?REV_A, W2, Acc0),
-    {ok, Acc5} = handle_rev_message(?REV_A, W3, Acc4),
+    {stop, Acc5} = handle_rev_message(?REV_A, W3, Acc4),
     {stop, Acc6} = handle_rev_message(Branch, Body, Acc5),
     ?assertEqual(fallback, Acc6#revs_acc.state).
 
@@ -1198,8 +1245,9 @@ t_digest_slow_body_hedges(_) ->
     #revs_acc{workers = [Body, W2, W3]} = Acc0 = digest_acc(2),
     Hedge = mock_hedge(W2),
     {ok, Acc1} = handle_rev_message(?REV_A, W2, Acc0),
-    {ok, Acc2} = handle_rev_message(?REV_A, W3, Acc1),
-    {stop, Acc3} = progress(Acc2#revs_acc{hedge_due = true}),
+    {stop, Acc2} = handle_rev_message(?REV_A, W3, Acc1),
+    ?assertEqual(r_met, Acc2#revs_acc.state),
+    {stop, Acc3} = progress(due(Acc2)),
     ?assertEqual(hedge, Acc3#revs_acc.state),
     Acc4 = hedge(Acc3),
     ?assert(meck:called(fabric_util, submit_jobs, [[W2], open_doc, [<<"one">>, [deleted]]])),
@@ -1232,14 +1280,29 @@ t_digest_hedge_skips_down_copies(_) ->
     Hedge = mock_hedge(W3),
     Down = fun(Node) -> {rexi_DOWN, nil, {nil, Node}, nil} end,
     {ok, Acc1} = handle_rev_message(?REV_A, W2, Acc0),
-    {ok, Acc2} = handle_rev_message(?REV_A, W3, Acc1),
-    {ok, Acc3} = handle_rev_message(Down('n2@h'), nil, Acc2),
-    {stop, Acc4} = progress(Acc3#revs_acc{hedge_due = true}),
+    {stop, Acc2} = handle_rev_message(?REV_A, W3, Acc1),
+    {stop, Acc3} = handle_rev_message(Down('n2@h'), nil, Acc2),
+    {stop, Acc4} = progress(due(Acc3)),
     ?assertMatch(#revs_acc{state = r_met, hedge_worker = Hedge}, hedge(Acc4)),
     ?assert(meck:called(fabric_util, submit_jobs, [[W3], open_doc, '_'])),
-    {ok, Acc5} = handle_rev_message(Down('n3@h'), nil, Acc3),
-    {stop, Acc6} = progress(Acc5#revs_acc{hedge_due = true}),
+    {stop, Acc5} = handle_rev_message(Down('n3@h'), nil, Acc3),
+    {stop, Acc6} = progress(due(Acc5)),
     ?assertMatch(#revs_acc{state = fallback, workers = []}, hedge(Acc6)).
+
+% The copy reading a large body takes longer: the hedge waits for it by
+% digest_read_hedge_ms_per_mb for each megabyte the largest vote announced.
+t_digest_hedge_waits_for_large_body(_) ->
+    mock_rev_cleanup(),
+    #revs_acc{workers = [_Body, W2, W3]} = Acc0 = digest_acc(2),
+    Acc1 = (due(Acc0))#revs_acc{hedge_ms_per_mb = 20},
+    {ok, Acc2} = handle_rev_message(?REV_A_SIZED(5000000), W2, Acc1),
+    {stop, Acc3} = handle_rev_message(?REV_A, W3, Acc2),
+    ?assertEqual(r_met, Acc3#revs_acc.state),
+    ?assertEqual(Acc1#revs_acc.hedge_from + 100, hedge_at(Acc3)),
+    % Votes without a size leave the hedge due at digest_read_hedge_ms
+    {ok, Acc4} = handle_rev_message(?REV_A_SIZED(0), W2, Acc1),
+    {stop, Acc5} = handle_rev_message(?REV_A, W3, Acc4),
+    ?assertEqual(hedge, Acc5#revs_acc.state).
 
 t_digest_late_reply_ignored(_) ->
     mock_rev_cleanup(),
@@ -1435,14 +1498,14 @@ t_go_digest_repairs_a_late_body(_) ->
     mock_digest(),
     meck:expect(fabric, update_docs, fun(_, _, _) -> {ok, []} end),
     meck:expect(fabric_util, recv, fun(Workers, _, Fun, Acc0, _) ->
-        case Acc0#revs_acc.hedge_worker of
-            undefined ->
-                [Body, W2, W3] = Workers,
-                {ok, Acc1} = Fun(?REV_A, W2, Acc0),
-                {ok, Acc2} = Fun(?REV_A, W3, Acc1),
-                {stop, Acc3} = Fun(?DOC_B, Body, Acc2),
-                {ok, Acc3};
-            Hedge ->
+        case Acc0 of
+            #revs_acc{state = r_not_met} ->
+                quorum_of_two(Fun, Workers, Acc0);
+            #revs_acc{hedge_worker = undefined} ->
+                [Body] = Workers,
+                {stop, Acc1} = Fun(?DOC_B, Body, Acc0),
+                {ok, Acc1};
+            #revs_acc{hedge_worker = Hedge} ->
                 {stop, Acc1} = Fun(?DOC_A, Hedge, Acc0),
                 {ok, Acc1}
         end
@@ -1451,6 +1514,18 @@ t_go_digest_repairs_a_late_body(_) ->
     meck:wait(fabric, update_docs, '_', 1000),
     Options = meck:capture(first, fabric, update_docs, '_', 3),
     ?assert(lists:member({'n1@h', [{1, <<"a1">>}]}, couch_util:get_value(read_repair, Options))).
+
+% The two copies asked for their revisions make the quorum, which leaves the
+% receive loop to wait for the body
+quorum_of_two(Fun, [_Body, W2, W3], Acc0) ->
+    {ok, Acc1} = Fun(?REV_A, W2, Acc0),
+    {stop, Acc2} = Fun(?REV_A, W3, Acc1),
+    {ok, Acc2}.
+
+% Waiting for the body, the receive loop ends at the hedge
+hedge_timeout(Acc, Timeout) ->
+    timer:sleep(Timeout),
+    {timeout, Acc}.
 
 t_go_digest_fallback(_) ->
     mock_digest(),
@@ -1466,7 +1541,8 @@ t_go_digest_fallback(_) ->
     ?assertEqual(2, meck:num_calls(fabric_util, recv, 5)),
     ?assert(meck:called(couch_stats, increment_counter, [[fabric, digest_read, fallback]])).
 
-% The first wait ends at the hedge, the second runs to the request deadline
+% Only the wait for the body ends at the hedge, the others run to the request
+% deadline
 t_go_digest_hedge_timer(_) ->
     mock_digest(),
     meck:expect(config, get_integer, fun
@@ -1476,13 +1552,12 @@ t_go_digest_hedge_timer(_) ->
     Self = self(),
     meck:expect(fabric_util, recv, fun(Workers, _, Fun, Acc0, Timeout) ->
         Self ! {recv_timeout, Timeout},
-        case Acc0#revs_acc.hedge_worker of
-            undefined ->
-                [_Body, W2, W3] = Workers,
-                {ok, Acc1} = Fun(?REV_A, W2, Acc0),
-                {ok, Acc2} = Fun(?REV_A, W3, Acc1),
-                {timeout, Acc2};
-            Hedge ->
+        case Acc0 of
+            #revs_acc{state = r_not_met} ->
+                quorum_of_two(Fun, Workers, Acc0);
+            #revs_acc{hedge_worker = undefined} ->
+                hedge_timeout(Acc0, Timeout);
+            #revs_acc{hedge_worker = Hedge} ->
                 {stop, Acc1} = Fun(?DOC_A, Hedge, Acc0),
                 {ok, Acc1}
         end
@@ -1490,11 +1565,42 @@ t_go_digest_hedge_timer(_) ->
     ?assertEqual(?DOC_A, go(<<"db">>, <<"one">>, [])),
     ?assert(meck:called(couch_stats, increment_counter, [[fabric, digest_read, hedge]])),
     ?assertEqual(2, meck:num_calls(fabric_util, submit_jobs, ['_', open_doc, '_'])),
+    ?assertEqual(3, meck:num_calls(fabric_util, recv, 5)),
+    [Before, Hedging, After] = [
+        receive
+            {recv_timeout, T} -> T
+        end
+     || _ <- lists:seq(1, 3)
+    ],
+    ?assert(Before > 20 andalso Hedging =< 20 andalso After > 20).
+
+% The votes announce a 5 MB body: the hedge waits 100 ms more for it
+t_go_digest_hedge_timer_follows_size(_) ->
+    mock_digest(),
+    meck:expect(config, get_integer, fun
+        ("fabric", "digest_read_hedge_ms", _) -> 20;
+        ("fabric", "digest_read_hedge_ms_per_mb", _) -> 20;
+        (Section, Key, Default) -> meck:passthrough([Section, Key, Default])
+    end),
+    Self = self(),
+    meck:expect(fabric_util, recv, fun(Workers, _, Fun, Acc0, Timeout) ->
+        case Acc0 of
+            #revs_acc{state = r_not_met} ->
+                [_Body, W2, W3] = Workers,
+                {ok, Acc1} = Fun(?REV_A_SIZED(5000000), W2, Acc0),
+                {stop, Acc2} = Fun(?REV_A_SIZED(5000000), W3, Acc1),
+                {ok, Acc2};
+            #revs_acc{hedge_worker = undefined} ->
+                Self ! {hedge_timeout, Timeout},
+                [Body] = Workers,
+                {stop, Acc1} = Fun(?DOC_A, Body, Acc0),
+                {ok, Acc1}
+        end
+    end),
+    ?assertEqual(?DOC_A, go(<<"db">>, <<"one">>, [])),
+    ?assertNot(meck:called(couch_stats, increment_counter, [[fabric, digest_read, hedge]])),
     receive
-        {recv_timeout, First} -> ?assert(First =< 20)
-    end,
-    receive
-        {recv_timeout, Second} -> ?assert(Second > 20)
+        {hedge_timeout, Timeout} -> ?assert(Timeout > 90 andalso Timeout =< 120)
     end.
 
 % Past the request deadline, each copy still running is logged under its job,
@@ -1580,14 +1686,13 @@ t_go_atts_fallback_reads_the_doc(_) ->
 
 t_go_atts_hedge_reads_the_atts(_) ->
     mock_digest(),
-    meck:expect(fabric_util, recv, fun(Workers, _, Fun, Acc0, _) ->
-        case Acc0#revs_acc.hedge_worker of
-            undefined ->
-                [_Body, W2, W3] = Workers,
-                {ok, Acc1} = Fun(?REV_A, W2, Acc0),
-                {ok, Acc2} = Fun(?REV_A, W3, Acc1),
-                {timeout, Acc2};
-            Hedge ->
+    meck:expect(fabric_util, recv, fun(Workers, _, Fun, Acc0, Timeout) ->
+        case Acc0 of
+            #revs_acc{state = r_not_met} ->
+                quorum_of_two(Fun, Workers, Acc0);
+            #revs_acc{hedge_worker = undefined} ->
+                hedge_timeout(Acc0, Timeout);
+            #revs_acc{hedge_worker = Hedge} ->
                 {stop, Acc1} = Fun(?ATTS_A, Hedge, Acc0),
                 {ok, Acc1}
         end
