@@ -999,9 +999,9 @@ db_doc_req(#httpd{method = 'GET', mochi_req = MochiReq} = Req, Db, DocId) ->
                     true -> nil;
                     false -> Rev0
                 end,
-            case Rev =:= nil andalso accepts_raw_body(Req, Options2) of
+            case Rev =:= nil andalso lists:all(fun raw_body_option/1, Options2) of
                 true ->
-                    send_raw_doc(Req, Db, DocId, Options2);
+                    send_negotiated_doc(Req, Db, DocId, Options2);
                 false ->
                     Doc = couch_doc_open(Db, DocId, Rev, Options2),
                     send_doc(Req, Doc, Options2)
@@ -1254,43 +1254,67 @@ send_doc_head(Req, Db, DocId) ->
         {ok, {{Pos, [Rev | _]}, false}} ->
             chttpd_stats:incr_reads(),
             Etag = couch_httpd:doc_etag(DocId, nil, {Pos, Rev}),
-            chttpd:etag_respond(Req, Etag, fun() ->
-                Headers = [
-                    {"Cache-Control", "must-revalidate"},
-                    {"Content-Type", "application/json"},
-                    {"ETag", Etag}
-                ],
-                chttpd:start_response(Req, 200, couch_httpd:http_1_0_keep_alive(Req, Headers))
-            end);
+            Headers = [
+                {"Cache-Control", "must-revalidate"},
+                {"ETag", Etag},
+                {"Vary", "Accept"}
+            ],
+            case chttpd:etag_match(Req, Etag) of
+                true ->
+                    chttpd:send_response(Req, 304, Headers, <<>>);
+                false ->
+                    Headers200 = [{"Content-Type", "application/json"} | Headers],
+                    chttpd:start_response(
+                        Req, 200, couch_httpd:http_1_0_keep_alive(Req, Headers200)
+                    )
+            end;
         Error ->
             throw(Error)
     end.
 
 send_doc(Req, Doc, Options) ->
+    send_doc(Req, Doc, Options, []).
+
+% A 304 carries the caching headers of the 200 it stands for
+send_doc(Req, Doc, Options, Headers0) ->
     case Doc#doc.meta of
         [] ->
             DiskEtag = couch_httpd:doc_etag(Doc),
+            Headers = [{"Cache-Control", "must-revalidate"}, {"ETag", DiskEtag} | Headers0],
             % output etag only when we have no meta
-            chttpd:etag_respond(Req, DiskEtag, fun() ->
-                send_doc_efficiently(Req, Doc, [{"ETag", DiskEtag}], Options)
-            end);
+            case chttpd:etag_match(Req, DiskEtag) of
+                true ->
+                    chttpd:send_response(Req, 304, Headers, <<>>);
+                false ->
+                    send_doc_efficiently(Req, Doc, Headers, Options)
+            end;
         _ ->
-            send_doc_efficiently(Req, Doc, [], Options)
+            send_doc_efficiently(Req, Doc, Headers0, Options)
+    end.
+
+% The body as it is stored or as JSON, as the Accept header asks: either answer
+% says it varies with it.
+send_negotiated_doc(Req, Db, DocId, Options) ->
+    case accepts_raw_body(Req) of
+        true ->
+            send_raw_doc(Req, Db, DocId, Options);
+        false ->
+            Doc = couch_doc_open(Db, DocId, nil, Options),
+            send_doc(Req, Doc, Options, [{"Vary", "Accept"}])
     end.
 
 % A client opts in to the body as it is stored by naming its media type in
 % Accept: */* never does.
-accepts_raw_body(#httpd{mochi_req = MochiReq}, Options) ->
-    lists:all(fun raw_body_option/1, Options) andalso
-        case MochiReq:get_header_value("Accept") of
-            undefined ->
-                false;
-            Accept ->
-                case mochiweb_util:parse_qvalues(Accept) of
-                    invalid_qvalue_string -> false;
-                    QValues -> lists:any(fun is_raw_body_type/1, QValues)
-                end
-        end.
+accepts_raw_body(#httpd{mochi_req = MochiReq}) ->
+    case MochiReq:get_header_value("Accept") of
+        undefined ->
+            false;
+        Accept ->
+            case mochiweb_util:parse_qvalues(Accept) of
+                invalid_qvalue_string -> false;
+                QValues -> lists:any(fun is_raw_body_type/1, QValues)
+            end
+    end.
 
 raw_body_option({Key, _}) ->
     lists:member(Key, [user_ctx, r]);
@@ -1324,7 +1348,7 @@ send_raw_doc(Req, Db, DocId, Options0) ->
                             )
                     end;
                 undefined ->
-                    send_doc(Req, Doc, Options0)
+                    send_doc(Req, Doc, Options0, [{"Vary", "Accept"}])
             end;
         Error ->
             throw(Error)

@@ -32,6 +32,9 @@ defmodule DocHeadWithoutBodyTest do
     resp = Couch.head("/#{db_name}/doc", headers: ["if-none-match": etag])
     assert resp.status_code == 304
     assert resp.headers.hdrs["etag"] == etag
+    assert resp.headers.hdrs["cache-control"] == "must-revalidate"
+    get = Couch.get("/#{db_name}/doc", headers: ["if-none-match": etag])
+    assert headers(resp) == headers(get)
 
     Couch.put("/#{db_name}/doc", body: %{_rev: rev}, query: %{w: 3})
     resp = Couch.head("/#{db_name}/doc", headers: ["if-none-match": etag])
