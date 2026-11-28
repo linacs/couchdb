@@ -32,6 +32,8 @@ raw_body_test_() ->
             ?TDEF(t_json_unless_asked),
             ?TDEF(t_json_for_options_that_need_the_body),
             ?TDEF(t_not_modified),
+            ?TDEF(t_json_varies_with_accept),
+            ?TDEF(t_multipart_revalidates),
             ?TDEF(t_missing_doc),
             ?TDEF(t_json_without_digest_reads)
         ])
@@ -101,6 +103,51 @@ t_not_modified({_, DocUrl}) ->
         [header("ETag", Headers), header("ETag", JsonHeaders)]
     ).
 
+% The JSON a client gets for the same URL without asking for the stored body is
+% the other variant: a cache keeps them apart by Accept, its 304 included. A
+% read that cannot be sent stored does not vary. A 304 carries the caching
+% headers of the 200 it stands for.
+t_json_varies_with_accept({_, DocUrl}) ->
+    {ok, 200, Headers, Json} = test_request:get(DocUrl, [?AUTH]),
+    Etag = header("ETag", Headers),
+    Varying = [{"cache-control", "must-revalidate"}, {"vary", "Accept"}],
+    ?assertEqual(Varying, caching(Headers)),
+    {ok, 304, NotModified, _} = test_request:get(DocUrl, [?AUTH, {"If-None-Match", Etag}]),
+    ?assertEqual(Varying, caching(NotModified)),
+    {Props} = couch_util:json_decode(Json),
+    Rev = binary_to_list(couch_util:get_value(<<"_rev">>, Props)),
+    lists:foreach(
+        fun(Query) ->
+            {ok, 200, Fixed, _} = test_request:get(DocUrl ++ Query, [?AUTH]),
+            {ok, 304, FixedNotModified, _} = test_request:get(
+                DocUrl ++ Query, [?AUTH, {"If-None-Match", Etag}]
+            ),
+            ?assertEqual(
+                {Query, [{"cache-control", "must-revalidate"}]},
+                {Query, caching(Fixed)}
+            ),
+            ?assertEqual({Query, caching(Fixed)}, {Query, caching(FixedNotModified)})
+        end,
+        ["?rev=" ++ Rev, "?conflicts=true"]
+    ).
+
+% A doc sent with its attachments as multipart/related asks to be revalidated
+% like its JSON, and so does its 304.
+t_multipart_revalidates({_, DocUrl}) ->
+    AttUrl = DocUrl ++ "-atts",
+    Doc =
+        <<"{\"_attachments\":{\"a.txt\":{\"content_type\":\"text/plain\",\"data\":\"aGVsbG8=\"}}}">>,
+    {ok, 201, _, _} = test_request:put(AttUrl, [?AUTH, {"Content-Type", "application/json"}], Doc),
+    Url = AttUrl ++ "?attachments=true",
+    Multipart = {"Accept", "multipart/related"},
+    {ok, 200, Headers, _} = test_request:get(Url, [?AUTH, Multipart]),
+    ?assertMatch("multipart/related;" ++ _, header("Content-Type", Headers)),
+    ?assertEqual([{"cache-control", "must-revalidate"}], caching(Headers)),
+    {ok, 304, NotModified, _} = test_request:get(
+        Url, [?AUTH, Multipart, {"If-None-Match", header("ETag", Headers)}]
+    ),
+    ?assertEqual(caching(Headers), caching(NotModified)).
+
 t_missing_doc({_, DocUrl}) ->
     ?assertMatch({ok, 404, _, _}, test_request:get(DocUrl ++ "-missing", [?AUTH, ?RAW])).
 
@@ -110,7 +157,8 @@ t_json_without_digest_reads({_, DocUrl}) ->
     ok = config:set("fabric", "digest_reads", "false", false),
     try
         {ok, 200, Headers, _} = test_request:get(DocUrl, [?AUTH, ?RAW]),
-        ?assertEqual("application/json", header("Content-Type", Headers))
+        ?assertEqual("application/json", header("Content-Type", Headers)),
+        ?assertEqual("Accept", header("Vary", Headers))
     after
         ok = config:set("fabric", "digest_reads", "true", false)
     end.
@@ -119,6 +167,14 @@ header(Name, Headers) ->
     Lower = string:lowercase(Name),
     [Value] = [V || {K, V} <- Headers, string:lowercase(K) =:= Lower],
     Value.
+
+caching(Headers) ->
+    lists:sort([
+        {Key, V}
+     || {K, V} <- Headers,
+        Key <- [string:lowercase(K)],
+        lists:member(Key, ["cache-control", "vary"])
+    ]).
 
 parts("multipart/related; boundary=\"" ++ Rest, Body) ->
     Boundary = list_to_binary(lists:droplast(Rest)),
