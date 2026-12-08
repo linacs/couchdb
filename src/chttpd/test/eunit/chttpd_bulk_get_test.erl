@@ -134,7 +134,9 @@ bulk_get_multiple_docs_no_batches_test_() ->
         fun teardown/1,
         [
             ?TDEF_FE(t_multiple_docs, 10),
-            ?TDEF_FE(t_mp_multiple_docs, 10)
+            ?TDEF_FE(t_mp_multiple_docs, 10),
+            ?TDEF_FE(t_sends_each_doc_before_reading_the_next, 10),
+            ?TDEF_FE(t_mp_sends_each_doc_before_reading_the_next, 10)
         ]
     }.
 
@@ -1376,6 +1378,63 @@ t_mp_multiple_docs({_, DbUrl}) ->
         end,
         lists:zip(lists:seq(1, ?DOC_COUNT), Res)
     ).
+
+t_sends_each_doc_before_reading_the_next({_, DbUrl}) ->
+    ?assert(first_doc_sent_before_second_read(DbUrl, [])).
+
+t_mp_sends_each_doc_before_reading_the_next({_, DbUrl}) ->
+    ?assert(first_doc_sent_before_second_read(DbUrl, [?MP_MIXED])).
+
+% Hold the read of the second document until the client has received the first
+% one, or until a timeout says the server sends nothing before reading them all.
+first_doc_sent_before_second_read(DbUrl, Headers) ->
+    Test = self(),
+    meck:new(fabric, [passthrough]),
+    meck:expect(fabric, open_revs, fun(Db, Id, Revs, Opts) ->
+        Test ! {reading, Id, self()},
+        receive
+            continue -> meck:passthrough([Db, Id, Revs, Opts])
+        end
+    end),
+    Docs = [#{<<"id">> => <<"1">>}, #{<<"id">> => <<"2">>}],
+    Body = jiffy:encode(#{<<"docs">> => Docs}),
+    Opts = [{stream_to, self()}, {stream_full_chunks, true}],
+    {ibrowse_req_id, ReqId} = ibrowse:send_req(
+        DbUrl ++ "/_bulk_get", [?JSON, ?AUTH | Headers], post, Body, Opts
+    ),
+    receive
+        {reading, <<"1">>, First} -> First ! continue
+    end,
+    receive
+        {reading, <<"2">>, Second} -> ok
+    end,
+    Sent = received_from(ReqId, <<"\"_id\":\"1\"">>, <<>>, 3000),
+    Second ! continue,
+    drain(ReqId),
+    Sent.
+
+drain(ReqId) ->
+    receive
+        {ibrowse_async_headers, ReqId, _, _} -> drain(ReqId);
+        {ibrowse_async_response, ReqId, _} -> drain(ReqId);
+        {ibrowse_async_response_end, ReqId} -> ok
+    end.
+
+received_from(ReqId, Needle, Acc, Timeout) ->
+    case binary:match(Acc, Needle) of
+        nomatch ->
+            receive
+                {ibrowse_async_headers, ReqId, "200", _} ->
+                    received_from(ReqId, Needle, Acc, Timeout);
+                {ibrowse_async_response, ReqId, Data} ->
+                    Acc1 = <<Acc/binary, (iolist_to_binary(Data))/binary>>,
+                    received_from(ReqId, Needle, Acc1, Timeout)
+            after Timeout ->
+                false
+            end;
+        _ ->
+            true
+    end.
 
 % Utility functions
 

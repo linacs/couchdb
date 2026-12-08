@@ -680,10 +680,10 @@ db_req(#httpd{method = 'POST', path_parts = [_, <<"_bulk_get">>]} = Req, Db) ->
             #doc_query_args{options = Options0} = bulk_get_parse_doc_query(Req),
             Options = [{user_ctx, Req#httpd.user_ctx} | Options0],
             {ArgsRefs, ArgsMap} = bulk_get_parse_args(Db, Docs),
-            ResultsMap = bulk_get_docs(Db, ArgsMap, Options),
+            Fetch = bulk_get_fetch(Db, ArgsMap, Options),
             case bulk_get_is_multipart(Req) of
-                false -> bulk_get_ret_json(Req, ArgsRefs, ResultsMap, Options);
-                true -> bulk_get_ret_multipart(Req, ArgsRefs, ResultsMap, Options)
+                false -> bulk_get_ret_json(Req, ArgsRefs, Fetch, Options);
+                true -> bulk_get_ret_multipart(Req, ArgsRefs, Fetch, Options)
             end
     end;
 db_req(#httpd{path_parts = [_, <<"_bulk_get">>]} = Req, _Db) ->
@@ -2459,7 +2459,21 @@ bulk_get_is_multipart(#httpd{mochi_req = MochiReq}) ->
     Related = MochiReq:accepts_content_type("multipart/related"),
     not Json andalso (Mixed orelse Related).
 
-bulk_get_docs(Db, #{} = ArgsMap, Options) ->
+% Without batches, a document is read when its turn to be sent comes, so the
+% coordinator holds one at a time instead of the whole request.
+bulk_get_fetch(Db, ArgsMap, Options) ->
+    case config:get_boolean("chttpd", "bulk_get_use_batches", true) of
+        true ->
+            ResultsMap = bulk_get_docs(Db, ArgsMap, Options, true),
+            fun(Ref) -> map_get(Ref, ResultsMap) end;
+        false ->
+            fun(Ref) ->
+                One = maps:with([Ref], ArgsMap),
+                map_get(Ref, bulk_get_docs(Db, One, Options, false))
+            end
+    end.
+
+bulk_get_docs(Db, #{} = ArgsMap, Options, UseBatches) ->
     % Sort args by doc ID to hopefully make querying B-trees a bit faster
     KeyFun = fun({Ref, {DocId, _, _}}) -> {DocId, Ref} end,
     CmpFun = fun(A, B) -> KeyFun(A) =< KeyFun(B) end,
@@ -2474,7 +2488,6 @@ bulk_get_docs(Db, #{} = ArgsMap, Options) ->
         end
     end,
     {ValidArgs, ErrorArgs} = lists:partition(PartFun, ArgsList),
-    UseBatches = config:get_boolean("chttpd", "bulk_get_use_batches", true),
     Responses =
         case UseBatches of
             true -> bulk_get_docs_batched(Db, ValidArgs, Options);
@@ -2543,23 +2556,28 @@ bulk_get_docs_individually(Db, Args, Options) when is_list(Args) ->
     end,
     lists:map(MapFun, Args).
 
-bulk_get_ret_json(#httpd{} = Req, ArgsRefs, ResultsMap, Options) ->
-    send_json(Req, 200, #{
-        <<"results">> => lists:map(
-            fun(Ref) ->
-                #{Ref := {DocId, Result, DocOpts}} = ResultsMap,
-                % We are about to encode the document into json and some of the
-                % provided general options might affect that so we make sure to
-                % combine all doc options and the general options together
-                AllOptions = DocOpts ++ Options,
-                #{
-                    <<"id">> => DocId,
-                    <<"docs">> => bulk_get_result(DocId, Result, AllOptions)
-                }
-            end,
-            ArgsRefs
-        )
-    }).
+bulk_get_ret_json(#httpd{} = Req, ArgsRefs, Fetch, Options) ->
+    {ok, Resp} = start_json_response(Req, 200),
+    couch_httpd:send_chunk(Resp, <<"{\"results\":[">>),
+    lists:foldl(
+        fun(Ref, Separator) ->
+            {DocId, Result, DocOpts} = Fetch(Ref),
+            % We are about to encode the document into json and some of the
+            % provided general options might affect that so we make sure to
+            % combine all doc options and the general options together
+            AllOptions = DocOpts ++ Options,
+            Entry = #{
+                <<"id">> => DocId,
+                <<"docs">> => bulk_get_result(DocId, Result, AllOptions)
+            },
+            couch_httpd:send_chunk(Resp, [Separator, ?JSON_ENCODE(Entry)]),
+            <<",">>
+        end,
+        <<>>,
+        ArgsRefs
+    ),
+    couch_httpd:send_chunk(Resp, <<"]}">>),
+    end_json_response(Resp).
 
 bulk_get_result(DocId, {error, {Rev, Error, Reason}}, _Options) ->
     [bulk_get_json_error_map(DocId, Rev, Error, Reason)];
@@ -2583,7 +2601,7 @@ bulk_get_json_error_map(DocId, Rev, Error, Reason) ->
         }
     }.
 
-bulk_get_ret_multipart(#httpd{} = Req, ArgsRefs, ResultsMap, Options) ->
+bulk_get_ret_multipart(#httpd{} = Req, ArgsRefs, Fetch, Options) ->
     MochiReq = Req#httpd.mochi_req,
     Mixed = MochiReq:accepts_content_type("multipart/mixed"),
     MpType =
@@ -2596,7 +2614,7 @@ bulk_get_ret_multipart(#httpd{} = Req, ArgsRefs, ResultsMap, Options) ->
     CType = {"Content-Type", BoundaryCType},
     {ok, Resp} = start_chunked_response(Req, 200, [CType]),
     ForeachFun = fun(Ref) ->
-        #{Ref := {DocId, Result, DocOpts}} = ResultsMap,
+        {DocId, Result, DocOpts} = Fetch(Ref),
         case Result of
             [_ | _] = DocRevs ->
                 AllOptions = DocOpts ++ Options,
