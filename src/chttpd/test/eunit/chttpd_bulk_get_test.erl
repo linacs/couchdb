@@ -10,6 +10,8 @@
 % License for the specific language governing permissions and limitations under
 % the License.
 
+% Modified by Omniscol for its fork of CouchDB 3.5.3: see FORK.md.
+
 -module(chttpd_bulk_get_test).
 
 -include_lib("couch/include/couch_db.hrl").

@@ -1,6 +1,14 @@
 Apache CouchDB README
 =====================
 
+.. note::
+
+    This branch is an independent fork of Apache CouchDB 3.5.3, for large
+    documents. It is not an Apache release, and its changes were written with AI
+    tools. `FORK.md <FORK.md>`_ says what they are, how to turn them on, and what
+    their limits are. Omniscol added this note: the rest of this file is
+    CouchDB's own README.
+
 +---------+
 | |1| |2| |
 +---------+
