@@ -10,6 +10,8 @@
 % License for the specific language governing permissions and limitations under
 % the License.
 
+% Modified by Omniscol for its fork of CouchDB: see FORK.md.
+
 -module(fabric_doc_open).
 
 -export([go/3, go_rev/3, go_atts/3, go_raw/3]).

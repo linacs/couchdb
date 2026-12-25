@@ -1,3 +1,4 @@
+# Modified by Omniscol for its fork of CouchDB: see FORK.md.
 %{
   "AllDocsTest": [
     "All Docs tests",
